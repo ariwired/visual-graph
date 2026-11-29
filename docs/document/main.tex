@@ -1,0 +1,1490 @@
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazilian]{babel}
+\usepackage{lmodern}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage{csquotes}
+\usepackage{xspace}
+\usepackage[backend=biber,style=authoryear,maxcitenames=2,maxbibnames=99]{biblatex}
+\addbibresource{refs.bib}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!50!black,
+  citecolor=blue!50!black,
+  urlcolor=blue!60!black,
+  pdftitle={VisualGraph - Relatório Técnico do Sistema},
+  pdfauthor={Projeto VisualGraph}
+}
+
+\setlist[itemize]{noitemsep,topsep=4pt}
+\setlist[enumerate]{itemsep=2pt,topsep=4pt}
+\renewcommand{\arraystretch}{1.25}
+
+\definecolor{codegray}{gray}{0.96}
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codegray},
+  frame=single,
+  breaklines=true,
+  columns=fullflexible,
+  showstringspaces=false,
+  tabsize=2
+}
+
+\newcommand{\mvp}{\textit{MVP}\xspace}
+\newcommand{\postmvp}{pós-\textit{MVP}\xspace}
+
+\title{\textbf{VisualGraph}\\
+Relatório Técnico do Sistema\\
+\large Busca visual e exploração de cenas com banco de dados orientado a grafos}
+\author{Documento-base de arquitetura e implementação}
+\date{Versão 0.2 -- 29 de novembro de 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+O VisualGraph é um sistema experimental para transformar imagens em representações estruturadas de cena, persistir essas representações em um banco de dados orientado a grafos e permitir exploração visual e consultas por relações entre objetos. O projeto tem o objetivo de demonstrar, de forma concreta, o valor de bancos de dados orientados a grafos para dados visuais estruturados.
+
+O escopo inicial não pretende resolver geração completa de \textit{scene graphs}. No \mvp, um detector pré-treinado localiza objetos e um mecanismo geométrico determinístico deriva relações espaciais verificáveis, como \texttt{LEFT\_OF}, \texttt{ABOVE}, \texttt{NEAR}, \texttt{OVERLAPS} e \texttt{CONTAINS}. O Neo4j armazena imagens como entidades lógicas, execuções de inferência, instâncias de objetos, classes e relacionamentos. Uma API em FastAPI expõe operações de ingestão, análise e consulta, enquanto uma interface React com Cytoscape.js apresenta a imagem, as caixas delimitadoras e o grafo da cena. A etapa posterior ao \mvp adiciona embeddings visuais baseados em CLIP, busca vetorial e busca híbrida estrutural-vetorial.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section*{Histórico de revisões}
+
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{Versão} & \textbf{Data} & \textbf{Alterações} \\
+\midrule
+0.1 & 13/09/2026 & Versão inicial, orientada a um seminário. \\
+0.2 & 29/11/2026 & Remoção do vínculo com o seminário e do cronograma datado; especificação normativa das regras geométricas e de \texttt{CONTAINS}; persistência apenas de relações direcionais canônicas e mapeamento de predicados na busca; estrutura de diretórios e variáveis alinhadas ao repositório; estado atual da implementação; propriedades de \texttt{InferenceRun} e constraint de \texttt{ModelArtifact}; ADRs 006 a 008; bibliografia completa. \\
+\bottomrule
+\end{tabularx}
+
+\section{Visão geral e introdução}
+
+\subsection{Objetivo}
+
+O objetivo do VisualGraph é construir uma aplicação que converta o conteúdo detectável de uma imagem em uma estrutura de grafo consultável. O sistema deve permitir que um usuário envie uma imagem, visualize os objetos detectados, observe as relações espaciais inferidas entre esses objetos e recupere imagens a partir de padrões relacionais.
+
+O projeto foi concebido para demonstrar, de forma concreta, por que uma representação orientada a grafos é adequada quando a pergunta deixa de ser apenas ``quais objetos existem nesta imagem?'' e passa a envolver estrutura, por exemplo:
+
+\begin{itemize}
+  \item quais imagens contêm uma pessoa próxima de um cachorro;
+  \item quais imagens contêm um carro à esquerda de uma pessoa;
+  \item quais objetos aparecem sobrepostos em uma cena;
+  \item quais classes de objetos aparecem em determinado tipo de relação;
+  \item no pós-\mvp, quais imagens são visualmente similares a uma consulta e, ao mesmo tempo, satisfazem um padrão estrutural.
+\end{itemize}
+
+A motivação acadêmica vem da literatura de \textit{scene graphs}, em que objetos, atributos e relações são representados de forma explícita. Johnson et al. mostraram que \textit{scene graphs} podem melhorar recuperação semântica de imagens em comparação com descritores que consideram apenas objetos ou características visuais de baixo nível \parencite{johnson2015scenegraphs}. O Visual Genome consolidou uma base de larga escala com objetos, atributos e relações densamente anotados \parencite{krishna2017visualgenome}. Suprem, Chau e Pu aproximaram essa linha de pesquisa do problema de bancos de grafos ao armazenar \textit{scene graphs} em Neo4j para busca exata e aproximada \parencite{suprem2018approximate}.
+
+\subsection{Escopo}
+
+\subsubsection{Dentro do escopo do \mvp}
+
+\begin{itemize}
+  \item upload de imagens JPEG, PNG e WebP;
+  \item validação de tipo, tamanho e integridade do arquivo;
+  \item cálculo de hash SHA-256 para identificação e deduplicação;
+  \item detecção de objetos com modelo pré-treinado;
+  \item armazenamento das caixas delimitadoras e escores de confiança;
+  \item derivação determinística de relações geométricas entre pares de objetos;
+  \item persistência das entidades e relações no Neo4j;
+  \item consulta por classe de objeto e por padrão sujeito--relação--objeto;
+  \item visualização do grafo correspondente a uma imagem;
+  \item visualização da imagem com \textit{bounding boxes};
+  \item API REST versionada;
+  \item execução local reproduzível com Docker Compose;
+  \item conjunto pequeno de imagens de demonstração e consultas previamente verificadas;
+  \item testes unitários, de integração e de API para os fluxos principais.
+\end{itemize}
+
+\subsubsection{Dentro do escopo pós-\mvp}
+
+\begin{itemize}
+  \item geração de embeddings visuais com modelo do tipo CLIP \parencite{radford2021clip};
+  \item índice vetorial no Neo4j;
+  \item busca por similaridade visual;
+  \item busca híbrida combinando similaridade vetorial e restrições estruturais;
+  \item padrões de consulta com múltiplos nós e múltiplas relações;
+  \item processamento assíncrono para lotes maiores;
+  \item comparação entre relações geométricas heurísticas e relações semânticas previstas por modelos de \textit{Scene Graph Generation};
+  \item avaliação formal de recuperação e qualidade das relações;
+  \item suporte opcional a modelos como RelTR ou SGTR para relações semânticas \parencite{cong2023reltr,li2022sgtr}.
+\end{itemize}
+
+\subsubsection{Fora do escopo inicial}
+
+\begin{itemize}
+  \item treinamento de um detector de objetos do zero;
+  \item treinamento de um modelo completo de \textit{Scene Graph Generation};
+  \item classificação de ações ou relações semânticas como \textit{holding}, \textit{riding} ou \textit{eating} a partir de regras geométricas;
+  \item reconhecimento facial e identificação de pessoas;
+  \item armazenamento de imagens como propriedades binárias no Neo4j;
+  \item ingestão de vídeo em tempo real;
+  \item sistema multiusuário completo com cadastro, perfis e autorização granular;
+  \item compromisso de disponibilidade ou escala de produção durante o \mvp.
+\end{itemize}
+
+A separação entre relações geométricas e relações semânticas é uma decisão central. Trabalhos de \textit{Visual Relationship Detection} demonstram que predicados visuais formam um problema próprio e não podem ser inferidos de modo confiável apenas a partir da posição relativa das caixas \parencite{lu2016vrd}. Pesquisas posteriores em geração de \textit{scene graphs} tratam o contexto global, as propostas de relação, o viés de distribuição e a previsão conjunta de entidades e predicados \parencite{xu2017messagepassing,zellers2018motifs,yang2018graphrcnn,tang2020unbiased}. Portanto, o VisualGraph deve nomear corretamente o que produz no \mvp: um \textit{scene graph geométrico derivado}, e não uma solução geral de SGG.
+
+\subsection{Público-alvo}
+
+O primeiro público é acadêmico: estudantes e docentes interessados em bancos de dados orientados a grafos. Para esse público, o sistema funciona como demonstração de modelagem por propriedades, travessias, casamento de padrões e visualização de relacionamentos.
+
+O segundo público é técnico: desenvolvedores, profissionais de dados e avaliadores de portfólio. Para eles, o projeto deve mostrar integração entre visão computacional, backend, persistência em grafos, modelagem de domínio, testes e interface de exploração.
+
+O terceiro público é experimental: pesquisadores e estudantes interessados em recuperação de imagens, \textit{scene graphs} e representação multimodal. Esse público é atendido principalmente pelas extensões pós-\mvp.
+
+\subsection{Critérios de sucesso}
+
+Para considerar o \mvp concluído, o sistema deverá cumprir os seguintes critérios:
+
+\begin{enumerate}
+  \item iniciar localmente por procedimento documentado e reproduzível;
+  \item receber uma imagem e concluir a análise sem intervenção manual;
+  \item mostrar as detecções sobre a imagem;
+  \item construir e persistir um grafo com pelo menos duas instâncias e uma relação quando a cena permitir;
+  \item exibir o grafo na interface;
+  \item executar ao menos três consultas relacionais previamente verificadas no conjunto de demonstração;
+  \item retornar as imagens correspondentes e destacar o subgrafo casado;
+  \item rejeitar arquivos inválidos de forma controlada;
+  \item não expor uma rota que execute Cypher arbitrário recebido do navegador;
+  \item manter testes automatizados para o motor de relações e os endpoints centrais.
+\end{enumerate}
+
+\section{Referencial teórico}
+
+\subsection{Bancos de dados orientados a grafos}
+
+Bancos de dados orientados a grafos representam entidades e conexões como componentes de primeira classe. A literatura histórica classifica esses bancos como modelos nos quais tanto o esquema quanto as instâncias assumem estruturas de grafo e nos quais as operações de manipulação são orientadas a relacionamentos \parencite{angles2008survey}. O modelo de \textit{property graph} tornou-se particularmente relevante por associar rótulos e propriedades a nós e relacionamentos \parencite{angles2018property}.
+
+No Neo4j, nós representam entidades, relacionamentos possuem direção e tipo, e ambos podem conter propriedades. Esse modelo é adequado ao VisualGraph porque a entidade \texttt{ObjectInstance} não é útil apenas isoladamente: sua posição em relação a outras instâncias compõe a informação que será consultada. A modelagem relacional tradicional poderia representar a mesma informação, mas consultas de caminhos e padrões seriam expressas como sequências de junções. A literatura sobre linguagens de consulta de grafos destaca \textit{graph patterns} e expressões navegacionais como operações fundamentais \parencite{angles2017foundations}.
+
+Cypher é adotado como linguagem de consulta. O sistema, porém, não entregará Cypher arbitrário ao cliente. O backend receberá um contrato de consulta estruturado, validará os campos e montará uma consulta parametrizada. Essa restrição melhora controle de acesso, previsibilidade e testabilidade.
+
+\subsection{Detecção de objetos}
+
+Detecção de objetos associa classes a regiões localizadas por caixas delimitadoras. O trabalho YOLO formulou a detecção como regressão direta de caixas e probabilidades em uma única rede, influenciando uma longa família de detectores de baixa latência \parencite{redmon2016yolo}. Alternativas modernas também incluem detectores baseados em Transformers, como DETR, que formula detecção como previsão de conjuntos \parencite{carion2020detr}.
+
+O VisualGraph não depende conceitualmente de uma arquitetura específica. O backend deverá expor uma interface \texttt{ObjectDetector}, permitindo trocar o detector sem alterar o modelo de grafo ou a API pública. Para a demonstração, a referência de implementação poderá utilizar YOLO11n pela simplicidade e velocidade. O pacote Ultralytics é distribuído sob AGPL-3.0 na modalidade aberta; por isso, a decisão de uso deve ser compatível com a licença do repositório \parencite{ultralytics2024yolo11}. Se for desejada uma licença permissiva no futuro, o adaptador poderá ser substituído por um detector disponível no Torchvision ou outra implementação compatível.
+
+O modelo pré-treinado utilizará classes do contexto de objetos comuns, alinhadas ao tipo de cena representado por bases como COCO \parencite{lin2014coco}. Nenhuma métrica do detector será apresentada como resultado científico do VisualGraph sem avaliação específica.
+
+\subsection{Scene graphs e relações visuais}
+
+Um \textit{scene graph} representa uma cena visual como estrutura de entidades, atributos e relações. Johnson et al. empregaram essa representação para recuperação semântica de imagens e mostraram que consultas estruturais podem distinguir cenas que compartilham objetos, mas possuem relações diferentes \parencite{johnson2015scenegraphs}.
+
+O Visual Genome expandiu a disponibilidade desse tipo de anotação ao organizar imagens com descrições de regiões, objetos, atributos e relações densas \parencite{krishna2017visualgenome}. Esse trabalho tornou-se referência para grande parte da literatura de \textit{Scene Graph Generation}.
+
+A geração automática é mais difícil que a simples extração de objetos. Lu et al. estudaram explicitamente a detecção de relações visuais e mostraram a necessidade de modelar objetos e predicados, inclusive com conhecimento linguístico para relações pouco frequentes \parencite{lu2016vrd}. Xu et al. formularam a construção do grafo por troca de mensagens entre objetos e relações \parencite{xu2017messagepassing}. Zellers et al. analisaram padrões recorrentes e contexto global no Visual Genome \parencite{zellers2018motifs}. Graph R-CNN propôs uma rede de propostas de relação e convolução em grafos para reduzir o custo de considerar todos os pares possíveis \parencite{yang2018graphrcnn}. VCTree introduziu estruturas dinâmicas para capturar contexto hierárquico \parencite{tang2019vctree}.
+
+A literatura também registra problemas de viés. Tang et al. mostram que distribuições de predicados são altamente desbalanceadas e podem induzir modelos a favorecer relações frequentes em detrimento de relações mais informativas \parencite{tang2020unbiased}. Trabalhos recentes usam Transformers e formulações de previsão de conjuntos, como SGTR e RelTR \parencite{li2022sgtr,cong2023reltr}. Surveys recentes organizam centenas de propostas, datasets, métricas e aplicações e mostram que SGG permanece uma área de pesquisa própria, com problemas de generalização, longa cauda e avaliação \parencite{chang2023survey,li2024sggsurvey}.
+
+A linha mais recente desloca parte do foco de vocabulários fechados para geração \textit{open-vocabulary} e modelos visão--linguagem. Li et al. formulam geração imagem--grafo com VLMs para produzir relações não restritas ao conjunto fechado tradicional \parencite{li2024pixels}. LLaVA-SpaceSGG explora \textit{visual instruction tuning} com atenção a relações espaciais \parencite{xu2025llavaspacesgg}. Em 2025, Universal Scene Graph Generation amplia a discussão para representações que combinam modalidades \parencite{wu2025universal}, enquanto VL-IRM aborda mineração de relações para SGG de vocabulário aberto \parencite{min2025vlirm}. Em 2026, OV-SGT mantém essa direção ao alinhar representações de relações ao espaço semântico do CLIP para generalização a predicados não vistos \parencite{vanica2026ovs}. Esses trabalhos orientam o backlog de relações semânticas do VisualGraph, mas não alteram o recorte do \mvp, que prioriza relações geométricas reproduzíveis.
+
+Essa literatura justifica o recorte do \mvp: o projeto não atribuirá semântica de ação a partir de geometria. As relações do \mvp são espaciais e derivadas por regras explícitas, o que torna o comportamento auditável e mantém o foco na modelagem e na consulta em grafo.
+
+\subsection{Recuperação de imagens orientada a grafos}
+
+Johnson et al. demonstraram recuperação de imagens por subgrafos de consulta, usando objetos, atributos e relações \parencite{johnson2015scenegraphs}. Suprem, Chau e Pu são a referência diretamente relacionada ao VisualGraph porque armazenaram metadados e \textit{scene graphs} em Neo4j e realizaram busca exata e aproximada de imagens a partir de descrições estruturais \parencite{suprem2018approximate}.
+
+A contribuição de engenharia pretendida no VisualGraph não é reivindicar a invenção de busca de imagens por grafos. A diferença está na composição de uma aplicação moderna de demonstração que automatiza ingestão, detecção, derivação geométrica, persistência, API e visualização interativa em um fluxo único, com uma segunda modalidade de busca vetorial planejada.
+
+\subsection{Embeddings multimodais e busca vetorial}
+
+CLIP aprende um espaço conjunto entre imagens e textos a partir de pares imagem--texto e mostrou capacidade de transferência \textit{zero-shot} para vários conjuntos de visão \parencite{radford2021clip}. No VisualGraph, um encoder desse tipo pode produzir um vetor por imagem para busca por similaridade e consulta textual.
+
+A busca vetorial não substitui a estrutura de grafo. Ela responde a uma pergunta diferente. Uma consulta por similaridade procura proximidade no espaço de embeddings; uma consulta estrutural impõe relações explícitas. O objetivo pós-\mvp é permitir ambas:
+
+\begin{equation}
+\mathrm{score}_{hybrid}(I) = \alpha\,\mathrm{sim}_{vector}(I,Q) + (1-\alpha)\,\mathrm{score}_{graph}(I,P),
+\end{equation}
+
+em que $Q$ é a consulta vetorial ou textual, $P$ é um padrão de grafo e $\alpha \in [0,1]$ controla a combinação. No caso mais simples, o componente estrutural é binário: a imagem satisfaz ou não satisfaz o padrão.
+
+O Neo4j atual oferece índices vetoriais. Na Community Edition, embeddings podem ser armazenados como listas numéricas e indexados, sem exigir um banco vetorial adicional para o escopo deste projeto \parencite{neo4jvector}. A decisão reduz o número de componentes operacionais e mantém a demonstração centrada no banco de grafos.
+
+\subsection{Datasets de referência}
+
+COCO fornece imagens de cenas cotidianas com anotações de objetos e segmentação por instância e é uma referência para detecção de objetos \parencite{lin2014coco}. Visual Genome é mais adequado para estudos de relações e \textit{scene graphs} \parencite{krishna2017visualgenome}. Open Images inclui classificação, detecção e centenas de milhares de relações visuais, sendo útil para extensões que avaliem predicados semânticos \parencite{kuznetsova2020openimages}.
+
+Para o \mvp, não é necessário baixar integralmente nenhum desses conjuntos. O sistema deverá operar com um conjunto curado pequeno de imagens, mantido apenas para demonstração e testes. Caso imagens externas sejam redistribuídas no repositório, suas licenças individuais deverão ser verificadas. Uma alternativa segura é manter scripts de download e não versionar os arquivos binários.
+
+\section{Trabalhos relacionados e diferença perante o estado da arte}
+
+\begin{longtable}{p{3.2cm}p{5.2cm}p{6.0cm}}
+\toprule
+\textbf{Trabalho} & \textbf{Contribuição relevante} & \textbf{Relação com o VisualGraph} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Trabalho} & \textbf{Contribuição relevante} & \textbf{Relação com o VisualGraph} \\
+\midrule
+\endhead
+\textcite{johnson2015scenegraphs} & Recuperação semântica de imagens usando objetos, atributos e relações representados como \textit{scene graphs}. & Fundamenta consultas estruturais. O VisualGraph implementa uma aplicação interativa e usa Neo4j como armazenamento operacional. \\
+\textcite{lu2016vrd} & Detecção de relações visuais com priors linguísticos. & Define o limite entre geometria e predicados semânticos. O \mvp não afirma detectar ações. \\
+\textcite{krishna2017visualgenome} & Visual Genome, com anotações densas de objetos, atributos e relações. & Base conceitual e possível fonte de benchmark futuro. \\
+\textcite{xu2017messagepassing} & Geração de \textit{scene graphs} por passagem iterativa de mensagens. & Representa SGG aprendido, fora do \mvp e possível extensão. \\
+\textcite{zellers2018motifs} & Uso de contexto global e análise de motivos recorrentes. & Mostra dependência entre classes de objetos e relações, relevante para interpretação de resultados futuros. \\
+\textcite{yang2018graphrcnn} & Graph R-CNN e propostas de relação eficientes. & Mostra que selecionar relações relevantes é um problema próprio em SGG. \\
+\textcite{suprem2018approximate} & Busca exata e aproximada de imagens com \textit{scene graphs} persistidos em Neo4j. & Trabalho mais próximo. O VisualGraph se diferencia pelo pipeline de ingestão automático, API moderna, relações geométricas auditáveis, UI integrada e plano de busca híbrida com embeddings. \\
+\textcite{tang2019vctree} & Estruturas contextuais dinâmicas. & Referência para extensão com relações aprendidas. \\
+\textcite{tang2020unbiased} & Estudo de viés e longa cauda em predicados. & Define riscos de uma fase futura de SGG semântico. \\
+\textcite{radford2021clip} & Espaço multimodal imagem--texto. & Fundamenta a busca vetorial pós-\mvp. \\
+\textcite{li2022sgtr} & SGG fim a fim com Transformer. & Possível alternativa futura às regras geométricas. \\
+\textcite{cong2023reltr} & Predição direta de triplas sujeito--predicado--objeto. & Possível adaptador de relações semânticas em versão experimental. \\
+\textcite{li2024pixels} & SGG de vocabulário aberto com modelos visão--linguagem e paradigma imagem--grafo. & Mostra uma direção futura para substituir o vocabulário fixo do \mvp por relações aprendidas e abertas. \\
+\textcite{xu2025llavaspacesgg} & \textit{Instruction tuning} multimodal voltado a SGG aberto e relações espaciais. & Referência futura para relações aprendidas; o \mvp mantém regras geométricas explícitas. \\
+\textcite{wu2025universal}; \textcite{min2025vlirm} & Universalização multimodal de scene graphs e mineração de relações em vocabulário aberto. & Situam a evolução possível do VisualGraph para consultas multimodais e predicados não fixos. \\
+\textcite{vanica2026ovs} & Transformer semântico com alinhamento ao CLIP para predicados não vistos. & Referência recente para uma fase de SGG semântico de vocabulário aberto. \\
+Surveys recentes \parencite{chang2023survey,li2024sggsurvey} & Taxonomias, datasets, aplicações, problemas e linhas de pesquisa de SGG. & Posicionam o projeto como sistema de integração e recuperação, não como novo modelo SGG. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Posicionamento técnico}
+
+O VisualGraph deve ser apresentado como sistema de engenharia aplicado a um problema estudado na literatura. A novidade de portfólio está na integração e na experiência de uso, não em uma reivindicação de novo algoritmo de visão computacional.
+
+O fluxo pretendido é:
+
+\begin{center}
+\texttt{imagem $\rightarrow$ detector $\rightarrow$ objetos $\rightarrow$ relações geométricas $\rightarrow$ property graph $\rightarrow$ consulta $\rightarrow$ visualização}
+\end{center}
+
+No pós-\mvp, acrescenta-se:
+
+\begin{center}
+\texttt{imagem $\rightarrow$ embedding $\rightarrow$ índice vetorial $\rightarrow$ busca híbrida grafo + vetor}
+\end{center}
+
+\section{Requisitos do sistema}
+
+\subsection{Requisitos funcionais}
+
+\begin{longtable}{p{1.4cm}p{12.8cm}}
+\toprule
+\textbf{ID} & \textbf{Requisito} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{ID} & \textbf{Requisito} \\
+\midrule
+\endhead
+RF-01 & O sistema deve receber imagens JPEG, PNG e WebP por upload. \\
+RF-02 & O sistema deve validar conteúdo, limite de tamanho e capacidade de decodificação antes de persistir a imagem. \\
+RF-03 & O sistema deve calcular SHA-256 do arquivo para identificação e deduplicação. \\
+RF-04 & O sistema deve executar um detector de objetos e registrar classe, confiança e caixa delimitadora de cada instância aceita pelo limiar configurado. \\
+RF-05 & O sistema deve calcular relações geométricas entre pares de instâncias de uma mesma imagem. \\
+RF-06 & O sistema deve persistir imagem lógica, execução de inferência, instâncias, classes e relações no Neo4j. \\
+RF-07 & O sistema deve recuperar o grafo associado a uma imagem. \\
+RF-08 & O sistema deve exibir a imagem com as caixas delimitadoras e rótulos. \\
+RF-09 & O sistema deve exibir um grafo interativo com os objetos e relações da imagem. \\
+RF-10 & O sistema deve permitir busca por padrão sujeito--relação--objeto, por exemplo \texttt{person NEAR dog}. \\
+RF-11 & O sistema deve retornar as imagens que satisfazem o padrão e indicar quais instâncias produziram o casamento. \\
+RF-12 & O sistema deve listar imagens analisadas com metadados básicos e estado da última execução. \\
+RF-13 & O sistema deve permitir reprocessar uma imagem com outro limiar ou outra versão de modelo sem perder a identificação da execução. \\
+RF-14 & O sistema deve permitir excluir uma imagem e os nós de inferência dependentes, mantendo classes globais compartilhadas. \\
+RF-15 & O sistema deve expor endpoints de saúde para banco e aplicação. \\
+RF-16 & No pós-\mvp, o sistema deve gerar um embedding visual por imagem e armazená-lo em propriedade indexável. \\
+RF-17 & No pós-\mvp, o sistema deve oferecer busca vetorial top-$k$. \\
+RF-18 & No pós-\mvp, o sistema deve combinar uma consulta vetorial com um padrão estrutural de grafo. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Regras de domínio}
+
+\begin{enumerate}
+  \item uma imagem física é identificada por hash e pode ter uma ou mais execuções de inferência;
+  \item uma execução pertence a exatamente uma imagem e registra versão do modelo, limiar e duração;
+  \item uma instância de objeto pertence a exatamente uma execução;
+  \item uma instância referencia uma classe global de objeto;
+  \item relações espaciais são criadas somente entre instâncias da mesma execução;
+  \item relações direcionais são persistidas apenas na forma canônica \texttt{LEFT\_OF} e \texttt{ABOVE}; \texttt{RIGHT\_OF} e \texttt{BELOW} não são gravadas e são resolvidas na consulta invertendo a direção da aresta (\texttt{A RIGHT\_OF B} $\equiv$ \texttt{B LEFT\_OF A});
+  \item \texttt{NEAR} e \texttt{OVERLAPS} são semanticamente simétricas; o banco armazena uma única aresta por par, orientada do menor para o maior identificador de instância, e as consultas as percorrem sem direção;
+  \item \texttt{CONTAINS} é direcional e não possui inversa persistida;
+  \item nenhuma relação geométrica será rotulada como uma ação sem um modelo semântico específico;
+  \item embeddings de imagens não serão transformados por padrão em relações \texttt{SIMILAR\_TO}; similaridade será consultada via índice vetorial para evitar crescimento quadrático e dados derivados obsoletos.
+\end{enumerate}
+
+\subsection{Requisitos não funcionais}
+
+\begin{longtable}{p{1.5cm}p{4cm}p{8.7cm}}
+\toprule
+\textbf{ID} & \textbf{Categoria} & \textbf{Requisito} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{ID} & \textbf{Categoria} & \textbf{Requisito} \\
+\midrule
+\endhead
+RNF-01 & Reprodutibilidade & O ambiente local deve ser inicializável com Docker Compose e variáveis documentadas. \\
+RNF-02 & Desempenho & A resposta de consultas de grafo deve ser interativa; a meta local é p95 inferior a 1 s para consultas estruturais sobre a base de demonstração, excluindo inferência. \\
+RNF-03 & Desempenho & A análise de uma imagem deve terminar em tempo adequado ao uso interativo local. Meta operacional: até 5 s em GPU compatível para imagens limitadas a aproximadamente 1280 px no maior lado; o valor deve ser medido e documentado, não assumido. \\
+RNF-04 & Segurança & Uploads devem ter limite de tamanho, nome interno gerado pelo servidor e validação por conteúdo. \\
+RNF-05 & Segurança & A API não deve interpolar valores do usuário diretamente em Cypher. \\
+RNF-06 & Segurança & A aplicação pública deve proteger operações de escrita por chave de API, OIDC ou mecanismo equivalente; o ambiente local de desenvolvimento pode operar sem autenticação. \\
+RNF-07 & Privacidade & Metadados EXIF devem ser removidos ou ignorados na cópia persistida por padrão. \\
+RNF-08 & Observabilidade & Logs devem registrar \texttt{request\_id}, \texttt{image\_id}, \texttt{run\_id}, duração e erro sem registrar bytes de imagem. \\
+RNF-09 & Manutenibilidade & Detector, motor de relações e repositório Neo4j devem possuir interfaces separadas. \\
+RNF-10 & Testabilidade & Regras geométricas devem ser funções determinísticas testáveis sem GPU e sem banco. \\
+RNF-11 & Portabilidade & O fluxo principal deve executar em Linux e containers. \\
+RNF-12 & Escalabilidade & O \mvp será otimizado para execução local e pequena base. Processamento em fila, múltiplos workers e armazenamento de objetos são extensões, não requisitos do \mvp. \\
+RNF-13 & Compatibilidade & A API pública deve ser versionada em \texttt{/api/v1}. \\
+RNF-14 & Qualidade & O núcleo de domínio e o motor de relações devem manter cobertura automatizada de testes mínima recomendada de 80\%, sem usar cobertura como substituto de testes de comportamento. \\
+RNF-15 & Licenciamento & Dependências e pesos devem ter licenças documentadas. O uso de Ultralytics aberto implica observar AGPL-3.0. \\
+\bottomrule
+\end{longtable}
+
+\section{Arquitetura e design}
+
+\subsection{Visão de alto nível}
+
+A arquitetura será modular, mas sem separar serviços prematuramente. No \mvp, o backend será uma aplicação FastAPI única com módulos internos bem definidos. Neo4j será o único banco. Arquivos de imagem ficarão em volume de filesystem. O frontend será uma SPA React.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=1.6cm and 2.2cm,
+  box/.style={draw, rounded corners, minimum width=3.0cm, minimum height=1.2cm, align=center, fill=blue!4},
+  store/.style={draw, cylinder, shape border rotate=90, aspect=0.25, minimum height=1.4cm, minimum width=2.7cm, align=center, fill=green!5},
+  arr/.style={-{Latex[length=3mm]}, thick}
+]
+\node[box] (user) {Usuário\\Navegador};
+\node[box, right=of user] (frontend) {React + TypeScript\\Cytoscape.js};
+\node[box, right=of frontend] (api) {FastAPI\\API REST};
+\node[box, above right=1.2cm and 1.6cm of api] (vision) {Vision Service\\ObjectDetector};
+\node[box, right=of api] (relations) {Relation Engine\\regras geométricas};
+\node[store, below=of api] (files) {Filesystem\\uploads};
+\node[store, right=of relations] (neo4j) {Neo4j\\property graph};
+\node[box, below=of relations] (embedding) {Embedding Service\\CLIP -- pós-MVP};
+
+\draw[arr] (user) -- (frontend);
+\draw[arr] (frontend) -- node[above, font=\footnotesize]{HTTP/JSON} (api);
+\draw[arr] (api) -- (vision);
+\draw[arr] (vision) -- (relations);
+\draw[arr] (api) -- (files);
+\draw[arr] (relations) -- (neo4j);
+\draw[arr] (api) -- (neo4j);
+\draw[arr,dashed] (api) -- (embedding);
+\draw[arr,dashed] (embedding) -- (neo4j);
+\end{tikzpicture}%
+}
+\caption{Arquitetura lógica do VisualGraph. Linhas tracejadas representam funcionalidades pós-\mvp.}
+\end{figure}
+
+\subsection{Componentes}
+
+\subsubsection{Frontend}
+
+Responsabilidades:
+
+\begin{itemize}
+  \item upload de imagem;
+  \item acompanhamento do resultado da análise;
+  \item renderização das caixas sobre a imagem;
+  \item renderização do grafo da cena com Cytoscape.js;
+  \item formulário de consulta estrutural;
+  \item apresentação dos resultados de busca;
+  \item destaque das instâncias e arestas que satisfizeram a consulta.
+\end{itemize}
+
+Tecnologias recomendadas na versão inicial: React 19.3, TypeScript, Vite 8.x e Cytoscape.js 3.33.x. React 19.3 foi publicado em setembro de 2026 e Vite 8 está na linha estável de 2026 \parencite{react2026,vite2026,cytoscapejs2026}.
+
+\subsubsection{API e camada de aplicação}
+
+FastAPI será responsável por validação de contratos, coordenação do caso de uso, tratamento de erros e documentação OpenAPI. A referência atual do projeto pode usar FastAPI 0.141.x \parencite{fastapi2026}.
+
+A API não deve conter lógica geométrica diretamente. Casos de uso chamam serviços de domínio:
+
+\begin{lstlisting}[language=Python]
+ImageService
+AnalysisService
+GraphSearchService
+ObjectDetector (protocol/interface)
+SpatialRelationEngine
+GraphRepository
+ImageStorage
+EmbeddingService  # post-MVP
+\end{lstlisting}
+
+\subsubsection{ObjectDetector}
+
+Contrato conceitual:
+
+\begin{lstlisting}[language=Python]
+class ObjectDetector(Protocol):
+    def detect(self, image: ImageInput) -> list[Detection]: ...
+\end{lstlisting}
+
+Cada \texttt{Detection} deve conter ao menos:
+
+\begin{lstlisting}
+class_id
+class_name
+confidence
+x1, y1, x2, y2
+\end{lstlisting}
+
+O adaptador de referência poderá usar YOLO11n. O nome e a versão real do peso devem ser persistidos em \texttt{InferenceRun}. O detector deve poder ser substituído por outro adaptador sem alterar o grafo.
+
+\subsubsection{SpatialRelationEngine}
+
+Esse módulo transforma caixas em relações geométricas. Ele deve ser determinístico, configurável e independente de Neo4j e PyTorch.
+
+Para uma caixa $b_i=(x_1,y_1,x_2,y_2)$, define-se:
+
+\begin{align}
+ c_x &= \frac{x_1+x_2}{2}, & c_y &= \frac{y_1+y_2}{2},\\
+ w &= x_2-x_1, & h &= y_2-y_1.
+\end{align}
+
+A distância normalizada entre centros de duas caixas é:
+
+\begin{equation}
+ d_n(i,j) = \frac{\sqrt{(c_{x_i}-c_{x_j})^2+(c_{y_i}-c_{y_j})^2}}{\sqrt{W^2+H^2}},
+\end{equation}
+
+em que $W$ e $H$ são largura e altura da imagem. A relação \texttt{NEAR} pode ser criada quando $d_n(i,j) \leq \tau_{near}$.
+
+A sobreposição é medida por IoU:
+
+\begin{equation}
+ IoU(A,B)=\frac{|A\cap B|}{|A\cup B|}.
+\end{equation}
+
+\texttt{OVERLAPS} será criada quando $IoU(A,B) \geq \tau_{iou}$. \texttt{CONTAINS} usa a razão de interseção pela área do objeto contido:
+
+\begin{equation}
+ containment(A,B)=\frac{|A\cap B|}{|B|}.
+\end{equation}
+
+\texttt{LEFT\_OF} e \texttt{ABOVE} são decididas pela diferença entre centros normalizada pela dimensão correspondente da imagem, com uma margem mínima $\delta$ para evitar arestas instáveis em caixas quase alinhadas. Como a origem é o canto superior esquerdo e $y$ cresce para baixo:
+
+\begin{align}
+ \texttt{LEFT\_OF}(A,B) &\iff \frac{c_x^B - c_x^A}{W} > \delta, &
+ \texttt{ABOVE}(A,B) &\iff \frac{c_y^B - c_y^A}{H} > \delta.
+\end{align}
+
+A Tabela~\ref{tab:regras} consolida as regras do \mvp. Elas são a referência normativa do motor geométrico.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X l l@{}}
+\toprule
+\textbf{Relação} & \textbf{Condição para o par ordenado $(A,B)$} & \textbf{Propriedade} & \textbf{Orientação} \\
+\midrule
+\texttt{LEFT\_OF} & $(c_x^B - c_x^A)/W > \delta$ & \texttt{score} & direcional \\
+\texttt{ABOVE} & $(c_y^B - c_y^A)/H > \delta$ & \texttt{score} & direcional \\
+\texttt{NEAR} & $d_n(A,B) \leq \tau_{near}$ & \texttt{distance\_norm} & simétrica \\
+\texttt{OVERLAPS} & $IoU(A,B) \geq \tau_{iou}$ e $|A \cap B| > 0$ & \texttt{iou} & simétrica \\
+\texttt{CONTAINS} & $containment(A,B) \geq \tau_{contain}$ e $|A| > |B|$ & \texttt{ratio} & direcional \\
+\bottomrule
+\end{tabularx}
+\caption{Regras geométricas do \mvp. \texttt{score} é a diferença normalizada entre centros.}
+\label{tab:regras}
+\end{table}
+
+Observações normativas:
+
+\begin{itemize}
+  \item $W$ e $H$ são as dimensões da imagem analisada; o motor recebe essas dimensões junto com as caixas;
+  \item caixas devem ter coordenadas finitas, largura e altura estritamente positivas e são recortadas aos limites da imagem antes do cálculo;
+  \item comparações direcionais são estritas; \texttt{NEAR}, \texttt{OVERLAPS} e \texttt{CONTAINS} usam limiares inclusivos;
+  \item as relações não são mutuamente exclusivas: um par pode ser \texttt{NEAR}, \texttt{OVERLAPS} e \texttt{CONTAINS} ao mesmo tempo, e um par diagonal pode ser \texttt{LEFT\_OF} e \texttt{ABOVE};
+  \item a condição $|A| > |B|$ em \texttt{CONTAINS} impede contenção mútua entre caixas quase idênticas;
+  \item \texttt{RIGHT\_OF} e \texttt{BELOW} não são calculadas nem persistidas; são obtidas na consulta pela inversão de \texttt{LEFT\_OF} e \texttt{ABOVE};
+  \item cada aresta registra \texttt{rule\_version}, alterada sempre que uma regra ou valor padrão mudar.
+\end{itemize}
+
+Os limiares são centralizados em configuração e validados por testes sintéticos. Valores padrão:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}l l l l@{}}
+\toprule
+\textbf{Símbolo} & \textbf{Campo} & \textbf{Variável de ambiente} & \textbf{Padrão} \\
+\midrule
+$\tau_{near}$ & \texttt{near\_threshold} & \texttt{RELATION\_NEAR\_THRESHOLD} & 0.18 \\
+$\tau_{iou}$ & \texttt{iou\_threshold} & \texttt{RELATION\_IOU\_THRESHOLD} & 0.10 \\
+$\delta$ & \texttt{direction\_margin} & \texttt{RELATION\_DIRECTION\_MARGIN} & 0.05 \\
+$\tau_{contain}$ & \texttt{containment\_threshold} & \texttt{RELATION\_CONTAINMENT\_THRESHOLD} & 0.90 \\
+\bottomrule
+\end{tabular}
+\caption{Parâmetros do motor geométrico.}
+\end{table}
+
+\subsubsection{GraphRepository}
+
+O repositório encapsula Cypher. A camada de aplicação não deverá concatenar consultas por conta própria. O repositório também concentrará criação de constraints, índices e consultas parametrizadas.
+
+\subsubsection{ImageStorage}
+
+O banco não guardará bytes de imagem. O storage grava arquivos com nome interno gerado pelo servidor e retorna uma referência. No desenvolvimento será um diretório montado por volume. Em uma versão pública poderá ser substituído por S3 compatível sem alterar o modelo de grafo.
+
+\subsection{Modelo de dados em grafo}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=2cm and 2.9cm,
+  entity/.style={draw, rounded corners, align=center, minimum width=3.1cm, minimum height=1.2cm, fill=blue!5},
+  arr/.style={-{Latex[length=3mm]}, thick},
+  every edge quotes/.style={font=\footnotesize}
+]
+\node[entity] (image) {\texttt{:Image}\\id, sha256, width, height};
+\node[entity, right=of image] (run) {\texttt{:InferenceRun}\\model, threshold, duration};
+\node[entity, right=of run] (instance) {\texttt{:ObjectInstance}\\bbox, confidence};
+\node[entity, right=of instance] (class) {\texttt{:ObjectClass}\\name, external\_id};
+\node[entity, below=2.2cm of run] (model) {\texttt{:ModelArtifact}\\name, version, weights};
+\node[entity, below=2.2cm of instance] (instance2) {\texttt{:ObjectInstance}\\outra instância};
+
+\draw[arr] (image) -- node[above, font=\footnotesize]{\texttt{HAS\_RUN}} (run);
+\draw[arr] (run) -- node[above, font=\footnotesize]{\texttt{DETECTED}} (instance);
+\draw[arr] (instance) -- node[above, font=\footnotesize]{\texttt{INSTANCE\_OF}} (class);
+\draw[arr] (run) -- node[left, font=\footnotesize]{\texttt{USED\_MODEL}} (model);
+\draw[arr] (run) -- node[sloped, above, font=\footnotesize]{\texttt{DETECTED}} (instance2);
+\draw[arr] (instance) -- node[right, font=\footnotesize]{\texttt{LEFT\_OF / ABOVE / NEAR / ...}} (instance2);
+\end{tikzpicture}%
+}
+\caption{Modelo conceitual do property graph.}
+\end{figure}
+
+\subsubsection{Nós}
+
+\paragraph{Image}
+
+Propriedades recomendadas:
+
+\begin{lstlisting}
+id: UUID/string
+sha256: string unique
+filename_original: string sanitized metadata only
+storage_key: string
+media_type: string
+width: integer
+height: integer
+created_at: datetime
+embedding: list<float>  # post-MVP
+\end{lstlisting}
+
+\paragraph{InferenceRun}
+
+\begin{lstlisting}
+id: UUID/string
+created_at: datetime
+detector_name: string
+detector_version: string
+weights_id: string
+confidence_threshold: float
+relation_rules_version: string
+relation_config: map serialized as JSON string
+duration_ms: integer
+detection_count: integer
+relation_count: integer
+status: string  # running | completed | failed
+error: string|null
+\end{lstlisting}
+
+\paragraph{ObjectInstance}
+
+\begin{lstlisting}
+id: UUID/string
+x1, y1, x2, y2: float
+cx, cy: float
+width, height: float
+confidence: float
+\end{lstlisting}
+
+\paragraph{ObjectClass}
+
+\begin{lstlisting}
+name: string unique
+source: string
+external_id: integer|null
+\end{lstlisting}
+
+\paragraph{ModelArtifact}
+
+\begin{lstlisting}
+name: string
+version: string
+weights_id: string unique  # e.g. SHA-256 of the weights file
+framework: string
+license: string
+\end{lstlisting}
+
+\subsubsection{Relacionamentos}
+
+\begin{lstlisting}
+(:Image)-[:HAS_RUN]->(:InferenceRun)
+(:InferenceRun)-[:USED_MODEL]->(:ModelArtifact)
+(:InferenceRun)-[:DETECTED]->(:ObjectInstance)
+(:ObjectInstance)-[:INSTANCE_OF]->(:ObjectClass)
+(:ObjectInstance)-[:LEFT_OF  {score, rule_version}]->(:ObjectInstance)
+(:ObjectInstance)-[:ABOVE    {score, rule_version}]->(:ObjectInstance)
+(:ObjectInstance)-[:NEAR     {distance_norm, rule_version}]->(:ObjectInstance)
+(:ObjectInstance)-[:OVERLAPS {iou, rule_version}]->(:ObjectInstance)
+(:ObjectInstance)-[:CONTAINS {ratio, rule_version}]->(:ObjectInstance)
+\end{lstlisting}
+
+Para relações simétricas, o par será ordenado pelo identificador antes da gravação, impedindo que \texttt{A NEAR B} e \texttt{B NEAR A} sejam duplicados. \texttt{RIGHT\_OF} e \texttt{BELOW} não existem como tipos de relacionamento no banco; ver regra de domínio correspondente e a Seção~\ref{sec:busca-predicados}.
+
+Observação: propriedades do tipo \texttt{map} não são aceitas pelo Neo4j como valor de propriedade; por isso \texttt{relation\_config} é gravado como string JSON, e os limiares mais consultados podem ser duplicados como propriedades escalares.
+
+\subsubsection{Constraints e índices}
+
+\begin{lstlisting}[language=SQL]
+CREATE CONSTRAINT image_id_unique IF NOT EXISTS
+FOR (n:Image) REQUIRE n.id IS UNIQUE;
+
+CREATE CONSTRAINT image_sha256_unique IF NOT EXISTS
+FOR (n:Image) REQUIRE n.sha256 IS UNIQUE;
+
+CREATE CONSTRAINT inference_run_id_unique IF NOT EXISTS
+FOR (n:InferenceRun) REQUIRE n.id IS UNIQUE;
+
+CREATE CONSTRAINT object_instance_id_unique IF NOT EXISTS
+FOR (n:ObjectInstance) REQUIRE n.id IS UNIQUE;
+
+CREATE CONSTRAINT object_class_name_unique IF NOT EXISTS
+FOR (n:ObjectClass) REQUIRE n.name IS UNIQUE;
+
+CREATE CONSTRAINT model_artifact_weights_unique IF NOT EXISTS
+FOR (n:ModelArtifact) REQUIRE n.weights_id IS UNIQUE;
+
+CREATE INDEX object_instance_confidence IF NOT EXISTS
+FOR (n:ObjectInstance) ON (n.confidence);
+\end{lstlisting}
+
+O índice em \texttt{confidence} atende ao filtro \texttt{min\_detection\_confidence} da busca relacional. Restrições de existência de propriedade exigem a Enterprise Edition; por isso, propriedades obrigatórias são garantidas pelo modelo de domínio.
+
+Essas instruções estão versionadas no arquivo \nolinkurl{cypher/schema.cypher} do pacote \nolinkurl{visual_graph.graph}, empacotadas com a aplicação e aplicadas de forma idempotente na inicialização da API e pelo comando \nolinkurl{python -m visual_graph.graph}. Se o Neo4j estiver indisponível nesse momento, a verificação de prontidão (\nolinkurl{/api/v1/health/ready}) tenta aplicá-las novamente e responde 503 até conseguir.
+
+No pós-\mvp, a propriedade \texttt{Image.embedding} terá índice vetorial. A sintaxe exata deve seguir a versão do Neo4j instalada, pois o suporte de busca vetorial vem recebendo alterações recentes \parencite{neo4jvector}.
+
+\subsection{Diagrama de fluxo funcional}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=1.4cm and 1.4cm,
+  proc/.style={draw, rounded corners, align=center, minimum width=2.6cm, minimum height=1cm, fill=blue!4},
+  dec/.style={draw, diamond, aspect=2.2, align=center, fill=yellow!8},
+  arr/.style={-{Latex[length=2.5mm]}, thick}
+]
+\node[proc] (upload) {Upload};
+\node[proc, right=of upload] (validate) {Validar e\\normalizar};
+\node[dec, right=of validate] (valid) {válida?};
+\node[proc, right=of valid] (detect) {Detectar\\objetos};
+\node[proc, right=of detect] (relations) {Calcular\\relações};
+\node[proc, right=of relations] (persist) {Persistir\\grafo};
+\node[proc, below=1.8cm of persist] (render) {Renderizar\\imagem + grafo};
+\node[proc, below=1.8cm of relations] (search) {Consultar\\padrões};
+\node[proc, below=1.8cm of valid] (reject) {Rejeitar\\com erro 4xx};
+
+\draw[arr] (upload)--(validate);
+\draw[arr] (validate)--(valid);
+\draw[arr] (valid)-- node[above]{sim} (detect);
+\draw[arr] (valid)-- node[left]{não} (reject);
+\draw[arr] (detect)--(relations);
+\draw[arr] (relations)--(persist);
+\draw[arr] (persist)--(render);
+\draw[arr, dashed] (search)-- node[left, font=\footnotesize, pos=0.4]{Cypher parametrizado} (persist);
+\draw[arr] (search)-- node[below, font=\footnotesize]{resultados} (render);
+\end{tikzpicture}%
+}
+\caption{Fluxo funcional do processamento e consulta.}
+\end{figure}
+
+\subsection{Diagrama de caso de uso}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.92\textwidth}{!}{%
+\begin{tikzpicture}[
+  actor/.style={draw, circle, minimum size=1.2cm, align=center, fill=gray!8},
+  usecase/.style={draw, ellipse, minimum width=4.6cm, minimum height=1.1cm, align=center, fill=blue!3},
+  line/.style={thick}
+]
+\node[actor] (u) {Usuário};
+\node[usecase, right=3.5cm of u, yshift=3cm] (uc1) {Enviar imagem};
+\node[usecase, right=3.5cm of u, yshift=1.5cm] (uc2) {Analisar imagem};
+\node[usecase, right=3.5cm of u] (uc3) {Explorar grafo da cena};
+\node[usecase, right=3.5cm of u, yshift=-1.5cm] (uc4) {Buscar padrão relacional};
+\node[usecase, right=3.5cm of u, yshift=-3cm] (uc5) {Reprocessar / excluir imagem};
+\node[usecase, right=3.5cm of u, yshift=-4.7cm] (uc6) {Buscar por similaridade\\pós-MVP};
+
+\draw[line] (u)--(uc1.west);
+\draw[line] (u)--(uc2.west);
+\draw[line] (u)--(uc3.west);
+\draw[line] (u)--(uc4.west);
+\draw[line] (u)--(uc5.west);
+\draw[line,dashed] (u)--(uc6.west);
+\end{tikzpicture}%
+}
+\caption{Casos de uso de alto nível.}
+\end{figure}
+
+\subsection{Casos de uso em Given--When--Then}
+
+\subsubsection{UC-01 -- Enviar imagem}
+
+\textbf{Given} que o usuário está na tela de ingestão e selecionou um arquivo suportado.\\
+\textbf{When} o usuário envia o arquivo.\\
+\textbf{Then} o backend valida o conteúdo, calcula o hash, persiste o arquivo com chave interna e retorna um \texttt{image\_id}. Se o hash já existir, o sistema deve retornar a entidade existente ou informar duplicidade conforme a política escolhida.
+
+\subsubsection{UC-02 -- Analisar imagem}
+
+\textbf{Given} que existe uma imagem válida persistida.\\
+\textbf{When} o usuário solicita análise.\\
+\textbf{Then} o detector gera instâncias, o motor geométrico calcula relações, uma nova \texttt{InferenceRun} é gravada no Neo4j e a API retorna contagens, duração e identificador da execução.
+
+\subsubsection{UC-03 -- Explorar grafo}
+
+\textbf{Given} que uma imagem possui uma execução concluída.\\
+\textbf{When} o usuário abre a visualização.\\
+\textbf{Then} o frontend obtém nós e arestas, mostra o grafo e sincroniza seleção de um nó com a caixa correspondente sobre a imagem.
+
+\subsubsection{UC-04 -- Buscar padrão relacional}
+
+\textbf{Given} que existem imagens analisadas.\\
+\textbf{When} o usuário pesquisa \texttt{person NEAR dog}.\\
+\textbf{Then} o backend valida as classes e o predicado permitido, executa Cypher parametrizado e retorna imagens e instâncias que satisfazem o padrão.
+
+\subsubsection{UC-05 -- Reprocessar}
+
+\textbf{Given} que uma imagem já possui uma execução.\\
+\textbf{When} o usuário altera o limiar de confiança ou seleciona outra versão de detector.\\
+\textbf{Then} o sistema cria uma nova \texttt{InferenceRun}; a execução anterior permanece rastreável até que uma política explícita de retenção a remova.
+
+\subsubsection{UC-06 -- Busca híbrida, pós-\mvp}
+
+\textbf{Given} que as imagens possuem embeddings indexados.\\
+\textbf{When} o usuário envia imagem ou texto de consulta e impõe uma relação estrutural.\\
+\textbf{Then} o sistema recupera candidatos por similaridade vetorial, filtra ou ranqueia pelos padrões do grafo e retorna resultados com os dois escores separados.
+
+\section{APIs e integrações}
+
+\subsection{Princípios da API}
+
+\begin{itemize}
+  \item prefixo \texttt{/api/v1};
+  \item JSON para respostas estruturadas;
+  \item \texttt{multipart/form-data} somente no upload;
+  \item UUIDs opacos;
+  \item erros no formato Problem Details ou estrutura equivalente estável;
+  \item paginação para listagens;
+  \item Cypher sempre parametrizado;
+  \item nenhum endpoint público para executar consulta Cypher livre.
+\end{itemize}
+
+\subsection{Endpoints do \mvp}
+
+\begin{longtable}{p{1.5cm}p{7.7cm}>{\raggedright\arraybackslash}p{4.7cm}}
+\toprule
+\textbf{Método} & \textbf{Rota} & \textbf{Finalidade} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Método} & \textbf{Rota} & \textbf{Finalidade} \\
+\midrule
+\endhead
+POST & \texttt{/api/v1/images} & Faz upload, valida e cria/recupera a entidade \texttt{Image}. \\
+GET & \texttt{/api/v1/images} & Lista imagens com paginação. \\
+GET & \texttt{/api/v1/images/\{image\_id\}} & Retorna metadados da imagem. \\
+DELETE & \texttt{/api/v1/images/\{image\_id\}} & Remove imagem e dados dependentes conforme política. \\
+POST & \texttt{/api/v1/images/\{image\_id\}/analyses} & Cria uma execução de inferência. \\
+GET & \texttt{/api/v1/images/\{image\_id\}/analyses} & Lista execuções da imagem. \\
+GET & \texttt{/api/v1/analyses/\{run\_id\}} & Retorna estado e métricas da execução. \\
+GET & \texttt{/api/v1/analyses/\{run\_id\}/graph} & Retorna nós, relações e metadados para renderização. \\
+POST & \texttt{/api/v1/search/graph} & Executa busca estruturada sujeito--predicado--objeto. \\
+GET & \texttt{/api/v1/health/live} & Verifica processo da aplicação. \\
+GET & \texttt{/api/v1/health/ready} & Verifica dependências, incluindo Neo4j. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Endpoints pós-\mvp}
+
+\begin{longtable}{p{1.5cm}p{7.7cm}>{\raggedright\arraybackslash}p{4.7cm}}
+\toprule
+\textbf{Método} & \textbf{Rota} & \textbf{Finalidade} \\
+\midrule
+POST & \texttt{/api/v1/search/vector} & Busca top-$k$ por embedding de imagem ou texto. \\
+POST & \texttt{/api/v1/search/hybrid} & Busca vetorial combinada com padrão estrutural. \\
+POST & \texttt{/api/v1/images/\{image\_id\}/embedding} & Gera/regenera embedding. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Exemplos de payloads}
+
+\subsubsection{Criar análise}
+
+\begin{lstlisting}
+POST /api/v1/images/2b8.../analyses
+Content-Type: application/json
+
+{
+  "detector": "yolo11n",
+  "confidence_threshold": 0.40,
+  "relation_config": {
+    "near_threshold": 0.18,
+    "iou_threshold": 0.10,
+    "direction_margin": 0.05,
+    "containment_threshold": 0.90
+  }
+}
+\end{lstlisting}
+
+Resposta:
+
+\begin{lstlisting}
+{
+  "run_id": "c7e...",
+  "image_id": "2b8...",
+  "status": "completed",
+  "detections": 7,
+  "relations": 12,
+  "duration_ms": 934
+}
+\end{lstlisting}
+
+\subsubsection{Buscar padrão}
+
+\begin{lstlisting}
+POST /api/v1/search/graph
+Content-Type: application/json
+
+{
+  "subject_class": "person",
+  "predicate": "NEAR",
+  "object_class": "dog",
+  "min_detection_confidence": 0.40,
+  "limit": 20
+}
+\end{lstlisting}
+
+Resposta:
+
+\begin{lstlisting}
+{
+  "query": {
+    "subject_class": "person",
+    "predicate": "NEAR",
+    "object_class": "dog"
+  },
+  "results": [
+    {
+      "image_id": "2b8...",
+      "run_id": "c7e...",
+      "subject_instance_id": "a1...",
+      "object_instance_id": "b4...",
+      "relationship": {
+        "type": "NEAR",
+        "distance_norm": 0.11
+      }
+    }
+  ]
+}
+\end{lstlisting}
+
+\subsection{Predicados aceitos na busca}
+\label{sec:busca-predicados}
+
+O campo \texttt{predicate} aceita somente os valores da tabela abaixo. Como o Cypher não permite parametrizar o tipo de um relacionamento, o backend mapeia cada predicado para um fragmento de consulta fixo, definido no código; classes, limiares e limites continuam sendo parâmetros. Valores fora da lista resultam em erro 422.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}l l@{}}
+\toprule
+\textbf{Predicado} & \textbf{Padrão Cypher entre sujeito \texttt{s} e objeto \texttt{o}} \\
+\midrule
+\texttt{LEFT\_OF} & \texttt{(s)-[r:LEFT\_OF]->(o)} \\
+\texttt{RIGHT\_OF} & \texttt{(o)-[r:LEFT\_OF]->(s)} \\
+\texttt{ABOVE} & \texttt{(s)-[r:ABOVE]->(o)} \\
+\texttt{BELOW} & \texttt{(o)-[r:ABOVE]->(s)} \\
+\texttt{NEAR} & \texttt{(s)-[r:NEAR]-(o)} \\
+\texttt{OVERLAPS} & \texttt{(s)-[r:OVERLAPS]-(o)} \\
+\texttt{CONTAINS} & \texttt{(s)-[r:CONTAINS]->(o)} \\
+\bottomrule
+\end{tabular}
+\caption{Mapeamento de predicados para padrões de grafo.}
+\end{table}
+
+\subsection{Autenticação e autorização}
+
+No ambiente local de desenvolvimento, autenticação é desnecessária porque a aplicação não estará exposta a usuários remotos. Não deve ser implementado um sistema de contas apenas para cumprir formalidade.
+
+Para publicação na internet:
+
+\begin{enumerate}
+  \item endpoints de leitura podem permanecer públicos se a base não contiver material privado;
+  \item endpoints de upload, análise, exclusão e reprocessamento devem exigir autenticação;
+  \item a primeira versão pode usar chave de API armazenada em segredo de ambiente para acesso administrativo;
+  \item uma versão multiusuário deve preferir provedor OIDC/OAuth2 e tokens assinados, evitando implementação própria de credenciais;
+  \item limites de requisição devem ser aplicados às rotas de upload e inferência.
+\end{enumerate}
+
+\section{Instalação e execução}
+
+\subsection{Pré-requisitos recomendados}
+
+Para desenvolvimento fora de containers:
+
+\begin{itemize}
+  \item Python 3.12;
+  \item Node.js em linha LTS, versão 24 ou posterior \parencite{node2026};
+  \item Neo4j Community 2026.08.1 ou versão 2026.x posterior; a 2026.08.0 deve ser evitada por um defeito que pode fazer consultas falharem, corrigido na 2026.08.1;
+  \item Neo4j Python Driver 6.3 ou posterior da linha 6.x \parencite{neo4jpython};
+  \item \texttt{uv} para gerenciar o ambiente Python do backend;
+  \item Docker Engine e Docker Compose v2 para a execução preferencial;
+  \item GPU NVIDIA é opcional, mas recomendada para inferência ao vivo; CPU deve permanecer funcional para testes e desenvolvimento sem requisitos rígidos de latência.
+\end{itemize}
+
+Versões de bibliotecas Python e JavaScript devem ser fixadas em arquivos de lock no repositório real. O relatório registra a linha de versões planejada, mas o \texttt{uv.lock} (ou \texttt{requirements.lock}) e o \texttt{package-lock.json} serão a fonte de verdade da build.
+
+\subsection{Estrutura de diretórios}
+
+A estrutura abaixo reflete o repositório atual. Itens marcados com \texttt{(*)} ainda serão criados.
+
+\begin{lstlisting}
+visual-graph/
+|-- backend/
+|   |-- pyproject.toml, uv.lock
+|   |-- src/visual_graph/
+|   |   |-- api/            # FastAPI routers (/api/v1)
+|   |   |-- application/    # (*) use-case services
+|   |   |-- domain/         # domain models
+|   |   |-- graph/          # Neo4j driver, schema, seed, GraphRepository
+|   |   |   `-- cypher/     # schema, sample scene and saved queries
+|   |   |-- spatial/        # SpatialRelationEngine
+|   |   |-- storage/        # (*) ImageStorage
+|   |   |-- vision/         # ObjectDetector adapters
+|   |   |-- config.py       # settings (pydantic-settings)
+|   |   `-- main.py         # app factory
+|   `-- tests/{unit,integration,api}/
+|-- frontend/               # (*) React + Vite + Cytoscape.js
+|   |-- src/
+|   `-- tests/
+|-- data/demo/              # (*) curated demo images (or download script)
+|-- docs/
+|   |-- document/           # this report (LaTeX)
+|   |-- graph-model.md
+|   `-- spatial-relationships.md
+|-- scripts/                # (*) seed_demo.py, benchmark.py
+|-- docker-compose.yml
+|-- .env.example
+`-- README.md
+\end{lstlisting}
+
+Uploads ficam em diretório configurável fora do controle de versão, e os pesos do detector em \texttt{weights/}, também ignorado pelo Git.
+
+\subsection{Variáveis de ambiente}
+
+\begin{lstlisting}
+APP_ENV=development
+API_HOST=127.0.0.1
+API_PORT=8000
+API_RELOAD=false
+
+# Neo4j container
+NEO4J_USER=neo4j
+NEO4J_PASSWORD=change-me
+NEO4J_HTTP_PORT=7474
+NEO4J_BOLT_PORT=7687
+
+# Backend connection (inside Compose: bolt://neo4j:7687)
+NEO4J_URI=bolt://localhost:7687
+NEO4J_DATABASE=neo4j
+
+UPLOAD_DIR=./data/uploads
+MAX_UPLOAD_MB=10
+
+DETECTOR_BACKEND=ultralytics
+DETECTOR_MODEL=yolo11n.pt
+DETECTION_CONFIDENCE=0.40
+DEVICE=auto
+
+RELATION_NEAR_THRESHOLD=0.18
+RELATION_IOU_THRESHOLD=0.10
+RELATION_DIRECTION_MARGIN=0.05
+RELATION_CONTAINMENT_THRESHOLD=0.90
+
+# Only for public deployment
+ADMIN_API_KEY=
+\end{lstlisting}
+
+O \texttt{config.py} já lê as variáveis de aplicação, Neo4j, upload e limiares geométricos, com validação de faixa. As variáveis do detector (\texttt{DETECTOR\_*}, \texttt{DETECTION\_CONFIDENCE}, \texttt{DEVICE}) e \texttt{ADMIN\_API\_KEY} serão adicionadas junto com os módulos que as consomem.
+
+\subsection{Execução local prevista}
+
+A experiência desejada após o repositório existir será:
+
+\begin{lstlisting}[language=bash]
+cp .env.example .env
+docker compose up --build
+\end{lstlisting}
+
+Serviços locais previstos:
+
+\begin{itemize}
+  \item frontend em \texttt{http://localhost:5173};
+  \item API em \texttt{http://localhost:8000};
+  \item documentação OpenAPI em \texttt{http://localhost:8000/docs};
+  \item Neo4j Browser em \texttt{http://localhost:7474};
+  \item Bolt em \texttt{bolt://localhost:7687}.
+\end{itemize}
+
+A execução local deve funcionar sem depender da internet depois da preparação inicial. Pesos do detector devem estar previamente disponíveis na máquina e montados em volume ou cache local.
+
+\section{Estado atual da implementação}
+
+Situação do repositório em 29 de novembro de 2026, considerando os pull requests que fecham as issues \#18, \#19 e \#20 e restauram o trabalho de \#11 e \#13--\#16, que não havia chegado à \texttt{main} por causa de merges em branches empilhadas:
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{3.6cm}p{2.0cm}>{\raggedright\arraybackslash}p{8.6cm}}
+\toprule
+\textbf{Item} & \textbf{Estado} & \textbf{Observação} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Item} & \textbf{Estado} & \textbf{Observação} \\
+\midrule
+\endhead
+Estrutura do backend & concluído & Pacote \texttt{visual\_graph} com \texttt{uv}, \texttt{ruff}, \texttt{mypy} estrito e \texttt{pytest}. \\
+CI do backend & concluído & Lint, checagem de tipos e testes unitários no GitHub Actions. \\
+Neo4j em Docker Compose & concluído & Imagem \texttt{neo4j:2026.08.1-community}. \\
+Conexão com o Neo4j & concluído & Fábrica de driver e verificação de conectividade com teste de integração. \\
+Rotas versionadas e health checks & concluído & \texttt{/api/v1/health/live} e \texttt{/api/v1/health/ready}; este verifica conectividade e aplicação do schema e responde 503 quando o banco não está disponível ou configurado. \\
+Schema do grafo & concluído & Seis constraints de unicidade e o índice de confiança, aplicados de forma idempotente na inicialização e por linha de comando. \\
+Modelo de grafo & concluído & Alinhado a este relatório (\texttt{ObjectClass}, \texttt{InferenceRun}, \texttt{ModelArtifact}, apenas relações canônicas) e documentado em \texttt{docs/graph-model.md}. \\
+Cena de exemplo e consultas salvas & concluído & Cena manual com duas execuções da mesma imagem, gerada com as regras da Tabela~\ref{tab:regras}, e oito consultas Cypher parametrizadas com testes de integração. \\
+Modelos de domínio & concluído & \texttt{Image}, \texttt{ModelArtifact}, \texttt{Detection}, \texttt{ObjectInstance}, \texttt{InferenceRun} e \texttt{Relation}, imutáveis e validados. \\
+Configuração & concluído & Variáveis de Neo4j, upload e limiares geométricos com validação de faixa. \\
+CI de integração & concluído & Job com Neo4j 2026.08.1 como serviço executando os testes \texttt{integration}, incluindo falhas controladas de credencial e indisponibilidade. \\
+Motor geométrico & parcial & Implementa \texttt{LEFT\_OF}, \texttt{RIGHT\_OF}, \texttt{ABOVE}, \texttt{BELOW}, \texttt{NEAR} e \texttt{OVERLAPS} com regras provisórias (distância entre bordas relativa ao tamanho da caixa; interseção sobre a menor área), com testes unitários. Deve ser migrado para as regras da Tabela~\ref{tab:regras}, incluir \texttt{CONTAINS}, registrar medidas e \texttt{rule\_version} e ordenar pares simétricos por identificador (issues \#26, \#27 e \#28). \\
+Ingestão, detector, repositório, API, frontend & pendente & Fases 1, 3, 4 e 5. \\
+\bottomrule
+\end{longtable}
+
+\section{Fases de implementação}
+
+\subsection{Fase 0 -- Fundamentos, bootstrap e modelo do grafo}
+
+\textbf{Objetivo}: criar a base do repositório e validar o caminho Python--Neo4j.
+
+Entregas:
+
+\begin{itemize}
+  \item estrutura de diretórios;
+  \item configuração de Python e frontend;
+  \item Docker Compose com Neo4j 2026.x;
+  \item arquivo de constraints;
+  \item rotas sob \texttt{/api/v1}, incluindo \texttt{/health/live} e \texttt{/health/ready};
+  \item modelos de domínio para \texttt{Image}, \texttt{Detection} e \texttt{Relation};
+  \item primeiro teste de escrita e leitura no Neo4j;
+  \item documentação do property graph;
+  \item CI mínimo de lint e testes unitários pode ser preparado, mas não é bloqueador para a primeira execução local.
+\end{itemize}
+
+Critério de saída: um script deve criar uma imagem fictícia, duas instâncias e uma relação e recuperá-las por Cypher.
+
+\subsection{Fase 1 -- Ingestão e detecção de objetos}
+
+\textbf{Objetivo}: obter detecções reproduzíveis a partir de uma imagem real.
+
+Entregas:
+
+\begin{itemize}
+  \item validação de imagem;
+  \item storage local;
+  \item cálculo de hash;
+  \item interface \texttt{ObjectDetector};
+  \item adaptador de detector escolhido;
+  \item normalização das coordenadas;
+  \item teste em conjunto pequeno de imagens;
+  \item medição básica de latência CPU/GPU.
+\end{itemize}
+
+Critério de saída: um comando ou teste recebe imagem e produz JSON de detecções sem depender do frontend.
+
+\subsection{Fase 2 -- Motor de relações geométricas}
+
+\textbf{Objetivo}: converter as detecções em arestas interpretáveis.
+
+Entregas:
+
+\begin{itemize}
+  \item funções para \texttt{LEFT\_OF}, \texttt{ABOVE}, \texttt{NEAR}, \texttt{OVERLAPS} e \texttt{CONTAINS}, conforme a Tabela~\ref{tab:regras};
+  \item migração das regras provisórias já implementadas e remoção de \texttt{RIGHT\_OF}/\texttt{BELOW} do motor;
+  \item estratégia de orientação canônica de relações simétricas;
+  \item configuração de limiares;
+  \item testes sintéticos extensivos;
+  \item serialização das relações com medidas usadas na decisão.
+\end{itemize}
+
+Critério de saída: um conjunto fixo de caixas sintéticas produz exatamente as relações esperadas.
+
+\subsection{Fase 3 -- Persistência do scene graph geométrico}
+
+\textbf{Objetivo}: persistir ponta a ponta imagem, execução, objetos e relações.
+
+Entregas:
+
+\begin{itemize}
+  \item \texttt{GraphRepository};
+  \item constraints e índices;
+  \item transação de persistência de uma execução;
+  \item consultas por imagem e por padrão;
+  \item exclusão consistente;
+  \item testes de integração contra Neo4j real em container.
+\end{itemize}
+
+Critério de saída: consulta Cypher retorna a imagem correta a partir de um padrão de relação.
+
+\subsection{Fase 4 -- API REST}
+
+\textbf{Objetivo}: tornar o pipeline utilizável por cliente web.
+
+Entregas:
+
+\begin{itemize}
+  \item upload;
+  \item criação de análise;
+  \item leitura do grafo;
+  \item busca relacional;
+  \item health checks;
+  \item tratamento de erros;
+  \item OpenAPI;
+  \item testes HTTP.
+\end{itemize}
+
+Critério de saída: o pipeline principal é executável apenas por chamadas HTTP.
+
+\subsection{Fase 5 -- Interface visual e demonstração}
+
+\textbf{Objetivo}: entregar a interface de exploração que materializa o \mvp.
+
+Entregas:
+
+\begin{itemize}
+  \item upload por navegador;
+  \item painel da imagem com caixas;
+  \item painel do grafo com Cytoscape.js;
+  \item formulário de busca;
+  \item cards de resultados;
+  \item seleção sincronizada entre nó e caixa;
+  \item conjunto curado de demonstração;
+  \item roteiro de consultas que não dependa de improviso.
+\end{itemize}
+
+Critério de saída: fluxo completo sem Neo4j Browser. O Browser poderá ser aberto para mostrar Cypher e o banco, mas não será necessário para que a aplicação funcione.
+
+\subsection{Fase 6 -- Estabilização e empacotamento}
+
+\textbf{Objetivo}: reduzir risco operacional e tornar o \mvp reproduzível por terceiros.
+
+Entregas:
+
+\begin{itemize}
+  \item Dockerfiles da API e do frontend e Docker Compose com a stack completa;
+  \item cache local dos pesos;
+  \item teste offline;
+  \item smoke test automatizado;
+  \item README com instruções de execução e capturas de tela ou gravação curta;
+  \item marcação de versão \texttt{v0.1.0} do \mvp.
+\end{itemize}
+
+Critério de saída: aplicação inicia e executa os casos de demonstração em ambiente limpo.
+
+\subsection{Fase 7 -- Embeddings e busca vetorial, pós-\mvp}
+
+\textbf{Objetivo}: adicionar recuperação por similaridade sem alterar o núcleo estrutural.
+
+Entregas:
+
+\begin{itemize}
+  \item adaptador de encoder CLIP;
+  \item geração de embedding;
+  \item índice vetorial;
+  \item busca por imagem;
+  \item busca por texto, se o encoder escolhido suportar;
+  \item avaliação de \textit{top-k};
+  \item documentação das diferenças entre similaridade e estrutura.
+\end{itemize}
+
+\subsection{Fase 8 -- Busca híbrida e SGG semântico, evolução}
+
+\textbf{Objetivo}: transformar o projeto em plataforma experimental mais completa.
+
+Possíveis entregas:
+
+\begin{itemize}
+  \item consulta composta por múltiplas triplas;
+  \item reranking híbrido;
+  \item adaptador RelTR/SGTR;
+  \item comparação entre arestas geométricas e predicados semânticos;
+  \item benchmark no Visual Genome ou Open Images;
+  \item métricas de SGG, seguindo definições revisadas na literatura \parencite{lorenz2024metrics};
+  \item análise de viés por frequência de predicados;
+  \item exportação de subgrafos para análise de dados.
+\end{itemize}
+
+\section{Sequência e estimativa de esforço}
+
+O projeto não está vinculado a uma data externa. A sequência abaixo prioriza uma vertical funcional completa antes de funcionalidades avançadas e parte do estado descrito na seção anterior. As estimativas são em dias úteis de trabalho e devem ser revistas ao fim de cada fase.
+
+\begin{longtable}{p{1.5cm}p{3.4cm}p{1.8cm}p{6.9cm}}
+\toprule
+\textbf{Ordem} & \textbf{Fase} & \textbf{Esforço} & \textbf{Resultado esperado} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Ordem} & \textbf{Fase} & \textbf{Esforço} & \textbf{Resultado esperado} \\
+\midrule
+\endhead
+1 & Fase 0 (conclusão) & concluída & Neo4j 2026.x, constraints, modelos de domínio, rotas \texttt{/api/v1} e teste de escrita e leitura. \\
+2 & Fase 2 (conclusão) & 1--2 dias & Motor conforme a Tabela~\ref{tab:regras}, com \texttt{CONTAINS}, medidas e \texttt{rule\_version}. \\
+3 & Fase 1 & 2--3 dias & Validação, storage, hash e detector gerando detecções normalizadas. \\
+4 & Fase 3 & 2--3 dias & Persistência completa e consultas de padrão no Neo4j. \\
+5 & Fase 4 & 2 dias & API REST com upload, análise, grafo e busca. \\
+6 & Fase 5 & 3--4 dias & Frontend com imagem, caixas, Cytoscape.js e busca. \\
+7 & Fase 6 & 2 dias & Stack completa em Compose, teste offline, smoke test e versão \texttt{v0.1.0}. \\
+8 & Fases 7--8 & -- & Embeddings, busca vetorial, busca híbrida, avaliação e SGG semântico opcional. \\
+\bottomrule
+\end{longtable}
+
+Com a Fase 0 concluída, o esforço restante estimado até o fim do \mvp é de 12 a 16 dias úteis. A Fase 2 é antecipada em relação à Fase 1 porque já está parcialmente implementada e não depende de detector nem de banco.
+
+\subsection{Escopo mínimo protegido}
+
+Se ocorrer atraso, a ordem de corte será:
+
+\begin{enumerate}
+  \item remover reprocessamento avançado;
+  \item reduzir o número de relações geométricas para \texttt{LEFT\_OF}, \texttt{ABOVE}, \texttt{NEAR} e \texttt{OVERLAPS};
+  \item manter somente uma execução por imagem na interface, preservando o modelo interno;
+  \item adiar qualquer autenticação de ambiente público;
+  \item adiar embeddings e busca vetorial integralmente;
+  \item nunca cortar persistência em Neo4j, consulta por relação ou visualização de grafo, porque esses elementos sustentam o propósito do projeto.
+\end{enumerate}
+
+\section{Roteiro de demonstração}
+
+O roteiro abaixo serve para apresentações do projeto, avaliações de portfólio e vídeos de demonstração. A demonstração deve evitar depender de uma única imagem ou de uma detecção imprevisível ao vivo. Recomenda-se manter um pequeno conjunto já analisado e, separadamente, mostrar uma imagem nova sendo processada.
+
+Sequência proposta:
+
+\begin{enumerate}
+  \item mostrar uma imagem comum e perguntar quais informações um modelo tabular simples armazenaria;
+  \item executar a análise e exibir bounding boxes;
+  \item abrir o grafo correspondente;
+  \item selecionar uma instância na imagem e mostrar o nó correspondente;
+  \item executar uma busca estrutural simples;
+  \item mostrar o Cypher equivalente no backend ou Neo4j Browser;
+  \item alterar a relação e observar a mudança de resultados;
+  \item explicar que embeddings resolvem similaridade, enquanto o grafo resolve padrões relacionais;
+  \item se a fase vetorial já estiver pronta, apresentar como extensão, não como dependência da demo principal.
+\end{enumerate}
+
+Exemplos de consultas apropriadas:
+
+\begin{lstlisting}[language=SQL]
+MATCH (img:Image)-[:HAS_RUN]->(run:InferenceRun)-[:DETECTED]->(p:ObjectInstance)
+MATCH (p)-[:INSTANCE_OF]->(:ObjectClass {name: $subject})
+MATCH (run)-[:DETECTED]->(d:ObjectInstance)
+MATCH (d)-[:INSTANCE_OF]->(:ObjectClass {name: $object})
+MATCH (p)-[r:NEAR]-(d)
+RETURN DISTINCT img, p, d, r
+LIMIT $limit;
+\end{lstlisting}
+
+O endpoint público não recebe esse texto. Ele recebe sujeito, predicado e objeto e escolhe a consulta correspondente.
+
+\section{Riscos, limitações e decisões de mitigação}
+
+\subsection{Falsos positivos e falsos negativos do detector}
+
+Toda relação depende das caixas detectadas. Se o detector omite um objeto, o grafo também o omite. Se cria uma caixa falsa, o grafo pode produzir relações falsas. A interface deverá mostrar os escores de confiança e o relatório não deve tratar o grafo como descrição perfeita da cena.
+
+\subsection{Relação espacial não implica relação semântica}
+
+Duas caixas próximas não significam interação. Pessoa próxima a bicicleta não implica que esteja montando nela. Essa limitação será explicitada na interface e na documentação. Relações de ação são trabalho posterior e possuem literatura própria \parencite{lu2016vrd,cong2023reltr}.
+
+\subsection{Complexidade quadrática dos pares}
+
+Com $n$ objetos, avaliar todos os pares é $O(n^2)$. Para imagens comuns do \mvp isso é aceitável. Em cenas densas, poderão ser aplicados filtros espaciais, limiar de confiança, top-$k$ de detecções ou estruturas de indexação. Graph R-CNN já mostrou a importância de reduzir o conjunto de propostas de relação em modelos SGG \parencite{yang2018graphrcnn}.
+
+\subsection{Viés dos dados e classes}
+
+Modelos treinados em COCO ou outras bases refletem suas taxonomias e distribuições. O projeto não deverá generalizar conclusões a domínios não avaliados. Uma extensão com SGG semântico deve observar viés e longa cauda de predicados \parencite{tang2020unbiased}.
+
+\subsection{Licenciamento}
+
+O repositório é licenciado sob MIT, enquanto o Ultralytics é distribuído sob AGPL-3.0 na modalidade aberta. O código próprio pode permanecer MIT, mas qualquer distribuição ou serviço em rede que inclua o adaptador Ultralytics deve cumprir as obrigações da AGPL-3.0. A arquitetura de adaptador reduz acoplamento e permite troca de detector; a escolha do adaptador padrão está registrada na ADR-006. Imagens de demonstração também precisam ter licença compatível ou não devem ser redistribuídas.
+
+\subsection{Dependência de internet}
+
+A execução local não dependerá de AuraDB, download de pesos ou CDN. O stack principal será local. Todos os assets necessários devem ser obtidos na preparação do ambiente.
+
+\subsection{Escopo excessivo}
+
+Busca vetorial, CLIP, SGG semântico e filas de processamento são extensões. O \mvp protege o núcleo: detecção, relação geométrica, Neo4j, consulta e visualização; nenhuma extensão começa antes da Fase 6 estar concluída.
+
+\section{Observabilidade e rastreabilidade}
+
+Cada execução deverá ter \texttt{run\_id} próprio. A rastreabilidade mínima registra:
+
+\begin{itemize}
+  \item hash da imagem;
+  \item nome e versão do detector;
+  \item identificador do peso;
+  \item limiar de confiança;
+  \item versão das regras geométricas;
+  \item duração da inferência;
+  \item quantidade de detecções;
+  \item quantidade de relações;
+  \item timestamp;
+  \item erro, quando houver.
+\end{itemize}
+
+Essa decisão permite comparar execuções e evita que mudanças de parâmetro sejam confundidas com alterações nos dados originais.
+
+\section{Plano de avaliação}
+
+Os casos de teste de cada fase são mantidos junto ao código, em \texttt{backend/tests} e, futuramente, \texttt{frontend/tests}. Neste relatório, a avaliação é dividida em quatro níveis.
+
+\subsection{Correção geométrica}
+
+Usar caixas sintéticas com respostas conhecidas para validar cada predicado e seus casos de fronteira. Esse é o teste mais determinístico do sistema.
+
+\subsection{Correção de persistência e consulta}
+
+Construir grafos pequenos conhecidos e verificar que Cypher recupera exatamente os padrões previstos, inclusive direção e relações simétricas.
+
+\subsection{Desempenho operacional}
+
+Medir, em hardware documentado:
+
+\begin{itemize}
+  \item tempo de upload e validação;
+  \item inferência;
+  \item cálculo de relações;
+  \item persistência;
+  \item consulta estrutural;
+  \item renderização inicial do grafo.
+\end{itemize}
+
+Não apresentar metas como resultados. Os números finais devem vir de medições reproduzíveis.
+
+\subsection{Avaliação pós-\mvp}
+
+A fase vetorial deverá medir pelo menos Recall@K ou Precision@K em consultas curadas. Uma fase SGG deve usar métricas reconhecidas na área e observar definições consistentes, ponto discutido por Lorenz et al. \parencite{lorenz2024metrics}.
+
+\section{Tecnologias e justificativas}
+
+\begin{longtable}{p{3.4cm}p{4.2cm}p{7cm}}
+\toprule
+\textbf{Tecnologia} & \textbf{Uso} & \textbf{Motivo} \\
+\midrule
+Python 3.12 & Backend e visão & Ecossistema de CV, tipagem moderna e integração simples com Neo4j. \\
+FastAPI 0.141 ou superior & API & Validação por modelos, OpenAPI e boa integração com Python assíncrono. \\
+Neo4j Community 2026.08.1+ & Banco & Property graph, Cypher e índice vetorial em um único sistema \parencite{neo4jgraphconcepts,neo4jvector}. \\
+Neo4j Python Driver 6.3+ & Acesso ao banco & Driver oficial e suporte às versões atuais do protocolo \parencite{neo4jpython}. \\
+PyTorch & Inferência & Base de modelos de visão e possibilidade de trocar o detector. \\
+YOLO11n, adaptador inicial & Detecção & Boa latência e integração simples; uso sujeito à AGPL-3.0 \parencite{ultralytics2024yolo11}. \\
+React 19.3 + TypeScript & Interface & SPA interativa e estado de UI previsível \parencite{react2026}. \\
+Vite 8.x & Build frontend & Tooling atual e simples \parencite{vite2026}. \\
+Cytoscape.js 3.33.x & Grafo interativo & Biblioteca específica para visualização e interação com redes \parencite{cytoscapejs2026}. \\
+Docker Compose & Execução local & Empacotamento reproduzível do banco, API e frontend. \\
+CLIP, pós-\mvp & Embeddings & Representação multimodal para busca vetorial \parencite{radford2021clip}. \\
+\bottomrule
+\end{longtable}
+
+\section{Decisões arquiteturais registradas}
+
+\subsection{ADR-001 -- Neo4j como banco principal}
+
+\textbf{Decisão}: utilizar Neo4j Community como armazenamento estruturado.\\
+\textbf{Razão}: o domínio é composto por instâncias e relações consultadas por padrões. Neo4j suporta property graph e Cypher diretamente \parencite{angles2017foundations,neo4jgraphconcepts}.\\
+\textbf{Consequência}: a equipe precisa modelar direção, tipo de relacionamento e índices explicitamente.
+
+\subsection{ADR-002 -- Arquivos fora do banco}
+
+\textbf{Decisão}: armazenar imagens em filesystem/objeto e somente metadados no grafo.\\
+\textbf{Razão}: bytes de imagem não participam de travessias e aumentariam backup e armazenamento do DB sem ganho para consultas.\\
+\textbf{Consequência}: backup deve contemplar banco e storage.
+
+\subsection{ADR-003 -- Relações geométricas no \mvp}
+
+\textbf{Decisão}: usar regras auditáveis em vez de modelo SGG completo.\\
+\textbf{Razão}: reduzir risco, manter o foco no banco e evitar afirmar capacidades semânticas não implementadas.\\
+\textbf{Consequência}: o vocabulário do \mvp é propositalmente limitado.
+
+\subsection{ADR-004 -- Sem fila no \mvp}
+
+\textbf{Decisão}: análise síncrona inicialmente.\\
+\textbf{Razão}: uma fila, broker e workers criariam mais componentes sem necessidade para uso local de usuário único.\\
+\textbf{Consequência}: uploads concorrentes não são o alvo do \mvp. Uma fila poderá ser adicionada quando processamento em lote justificar.
+
+\subsection{ADR-005 -- Similaridade via índice vetorial}
+
+\textbf{Decisão}: não criar \texttt{SIMILAR\_TO} entre todos os pares de imagens por padrão.\\
+\textbf{Razão}: materializar similaridade gera até $O(N^2)$ arestas e exige recomputação conforme a base cresce.\\
+\textbf{Consequência}: resultados de similaridade são produzidos sob consulta. Arestas k-NN materializadas só serão consideradas se houver caso analítico claro.
+
+\subsection{ADR-006 -- Adaptador de detecção e licença}
+
+\textbf{Status}: pendente.\\
+\textbf{Contexto}: o repositório é MIT; o Ultralytics (YOLO11) é AGPL-3.0 na modalidade aberta; detectores do Torchvision têm licença permissiva, mas integração e latência menos convenientes.\\
+\textbf{Opções}: (a) Ultralytics como adaptador padrão, aceitando as obrigações da AGPL-3.0 para distribuições ou serviços que o incluam; (b) adaptador Torchvision como padrão e Ultralytics como dependência opcional.\\
+\textbf{Consequência}: em ambos os casos, as dependências de visão ficam em um grupo opcional do \texttt{pyproject.toml}, para que o núcleo e o CI não dependam de PyTorch. A decisão deve ser tomada antes da Fase 1.
+
+\subsection{ADR-007 -- Relações direcionais canônicas}
+
+\textbf{Decisão}: persistir apenas \texttt{LEFT\_OF} e \texttt{ABOVE}; \texttt{RIGHT\_OF} e \texttt{BELOW} são resolvidas na consulta pela inversão da direção.\\
+\textbf{Razão}: evita duplicar arestas direcionais e elimina a possibilidade de as duas formas divergirem no banco.\\
+\textbf{Consequência}: o mapeamento de predicados da Seção~\ref{sec:busca-predicados} é obrigatório no backend, e a interface deve exibir a forma canônica ao renderizar o grafo.
+
+\subsection{ADR-008 -- Regras geométricas normalizadas pela imagem}
+
+\textbf{Decisão}: adotar as regras da Tabela~\ref{tab:regras}, com distâncias e margens normalizadas pelas dimensões da imagem, como referência normativa.\\
+\textbf{Razão}: os limiares ficam comparáveis entre imagens de resoluções diferentes e são expressos em uma única escala, o que facilita a configuração e a explicação.\\
+\textbf{Consequência}: o motor provisório, baseado em distâncias relativas ao tamanho das caixas, será migrado na Fase 2; o \texttt{rule\_version} distingue resultados produzidos antes e depois da migração.
+
+\section{Conclusão de projeto}
+
+O VisualGraph será implementado primeiro como uma demonstração de property graph aplicada a cenas visuais. O \mvp é deliberadamente menor que um sistema completo de SGG: ela combina um detector pré-treinado, relações geométricas explícitas, Neo4j, API e visualização. Esse recorte permite explicar com clareza a diferença entre armazenar objetos como registros independentes e armazenar relações que podem ser consultadas como padrões.
+
+Depois do \mvp, o projeto pode crescer em duas direções que permanecem compatíveis com a arquitetura definida. A primeira adiciona embeddings e busca híbrida. A segunda troca ou complementa o motor geométrico por modelos de relações semânticas e passa a avaliar resultados com datasets e métricas de SGG. Em ambas, a camada de banco e a rastreabilidade das execuções continuam válidas.
+
+\printbibliography[title={Referências}]
+
+\end{document}

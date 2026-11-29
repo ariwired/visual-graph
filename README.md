@@ -3,7 +3,7 @@
 <img src="https://img.shields.io/badge/Cypher-018BFF?style=for-the-badge" alt="Cypher">
 <img src="https://img.shields.io/badge/PyTorch-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white" alt="PyTorch">
 <img src="https://img.shields.io/badge/OpenCV-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white" alt="OpenCV">
-<img src="https://img.shields.io/badge/Vue.js-4FC08D?style=for-the-badge&logo=vuedotjs&logoColor=white" alt="Vue.js">
+<img src="https://img.shields.io/badge/React-20232A?style=for-the-badge&logo=react&logoColor=61DAFB" alt="React">
 <img src="https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript">
 <img src="https://img.shields.io/badge/Cytoscape.js-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black" alt="Cytoscape.js">
 <img src="https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker">
@@ -19,12 +19,10 @@ VisualGraph is a project for representing visual scenes as graphs. The initial i
 For example, an image may be represented as:
 
 ```text
-Image
- ├── CONTAINS → Person
- ├── CONTAINS → Dog
- └── CONTAINS → Bicycle
+Image ── HAS_RUN ──→ InferenceRun
+InferenceRun ── DETECTED ──→ Person, Dog, Bicycle   (each INSTANCE_OF an ObjectClass)
 
-Person ── NEAR ──→ Dog
+Person ── NEAR ── Dog
 Person ── LEFT_OF ──→ Bicycle
 ```
 
@@ -41,16 +39,19 @@ The first version of the project will focus on:
 * persistence and querying with Neo4j;
 * visualization of the generated scene graph.
 
-The initial relationships will be based on geometric information from bounding boxes, such as:
+The initial relationships will be based on geometric information from bounding boxes:
 
 ```text
-LEFT_OF
-RIGHT_OF
-ABOVE
-BELOW
+LEFT_OF    (RIGHT_OF is answered at query time by reversing LEFT_OF)
+ABOVE      (BELOW is answered at query time by reversing ABOVE)
 NEAR
 OVERLAPS
+CONTAINS
 ```
+
+These are geometric relationships derived from box positions, not learned semantic
+relationships such as "holding" or "riding". The full specification (rules, thresholds,
+data model and API) is in the technical report at `docs/document/main.tex`.
 
 Future versions may explore image embeddings, vector search, semantic relationships, and hybrid visual search.
 
