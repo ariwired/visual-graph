@@ -111,6 +111,20 @@ MATCH p=(:Image {id: "sample-street-1"})-[*1..3]->() RETURN p
 
 The seed lives in `backend/src/visual_graph/graph/cypher/seed_sample_scene.cypher`.
 
+### API
+
+```bash
+cd backend
+uv run visual-graph         # http://127.0.0.1:8000, OpenAPI docs at /docs
+```
+
+* `GET /api/v1/health/live` — the process is up (never touches the database).
+* `GET /api/v1/health/ready` — Neo4j is reachable and the schema is applied; `503` otherwise.
+
+The API starts even when Neo4j is down or `NEO4J_PASSWORD` is missing: liveness stays
+green and readiness reports the problem. The schema is applied at startup, or on the
+first readiness check once Neo4j is back.
+
 ## License
 
 This project is licensed under the MIT License.
