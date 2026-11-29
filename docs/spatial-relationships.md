@@ -1,5 +1,12 @@
 # Spatial relationships
 
+> **Status (2026-11-29):** this page describes the *current, provisional*
+> implementation. The normative rules are defined in the technical report
+> (`docs/document/main.tex`, "Regras geométricas do MVP"): NEAR and directional
+> margins normalized by image size, OVERLAPS by IoU, a new CONTAINS rule, and
+> only LEFT_OF/ABOVE persisted. The engine will be migrated in Phase 2, and this
+> page will be rewritten with it.
+
 Relationships are computed from axis-aligned bounding boxes using explicit
 geometric rules (`backend/src/visual_graph/spatial/`). They do not depend on
 Neo4j or on any particular detector.
