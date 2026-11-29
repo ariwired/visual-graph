@@ -56,6 +56,18 @@ Future versions may explore image embeddings, vector search, semantic relationsh
 
 ## Local development
 
+### Tests
+
+```bash
+cd backend
+uv run pytest                 # unit and API tests, no database needed
+uv run pytest -m integration  # integration tests, need the Neo4j container below
+```
+
+CI runs both suites on every pull request that touches the backend; the integration job
+starts its own Neo4j service container. Wrong credentials and an unreachable database
+fail fast with `AuthError` / `ServiceUnavailable` instead of hanging.
+
 ### Neo4j
 
 Requirements: Docker with Compose, and [uv](https://docs.astral.sh/uv/) for the backend.
