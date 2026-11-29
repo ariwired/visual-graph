@@ -1,107 +1,167 @@
 # Property graph model
 
-The model is independent of the computer-vision pipeline: it only needs an image,
-individual detected objects with bounding boxes, and their classes.
+This is the model defined in the technical report (`docs/document/main.tex`,
+"Modelo de dados em grafo"). It is independent of the computer-vision pipeline:
+it only needs an image, the runs that analysed it, the detected objects with
+bounding boxes, and their classes.
 
 ```text
-(:Image)-[:CONTAINS]->(:ObjectInstance)-[:IS_A]->(:Class)
-(:ObjectInstance)-[:LEFT_OF|RIGHT_OF|ABOVE|BELOW|NEAR|OVERLAPS]->(:ObjectInstance)
+(:Image)-[:HAS_RUN]->(:InferenceRun)-[:DETECTED]->(:ObjectInstance)-[:INSTANCE_OF]->(:ObjectClass)
+(:InferenceRun)-[:USED_MODEL]->(:ModelArtifact)
+(:ObjectInstance)-[:LEFT_OF|ABOVE|NEAR|OVERLAPS|CONTAINS]->(:ObjectInstance)
 ```
+
+An image can be analysed several times (another detector, another threshold).
+Each analysis is an `InferenceRun`; its instances and relationships belong to that
+run only, so runs never mix.
 
 ## Nodes
 
 ### `Image`
 
-| Property | Type | Required | Notes |
-|---|---|---|---|
-| `id` | string (UUID) | yes | Unique identifier |
-| `uri` | string | yes | Where the file is stored (path or URL) |
-| `width` | integer | yes | Pixels |
-| `height` | integer | yes | Pixels |
-| `created_at` | datetime | no | Ingestion time |
+A physical image, identified by the SHA-256 of its bytes. The bytes themselves are
+stored outside the database (ADR-002).
+
+| Property | Type | Notes |
+|---|---|---|
+| `id` | string (UUID) | Unique |
+| `sha256` | string | Unique, 64 lowercase hex characters (deduplication) |
+| `storage_key` | string | Server-generated location of the file |
+| `filename_original` | string | Sanitized, metadata only |
+| `media_type` | string | e.g. `image/jpeg` |
+| `width`, `height` | integer | Pixels |
+| `created_at` | datetime | Ingestion time |
+
+### `InferenceRun`
+
+| Property | Type | Notes |
+|---|---|---|
+| `id` | string (UUID) | Unique |
+| `created_at` | datetime | |
+| `detector_name`, `detector_version`, `weights_id` | string | What produced the detections |
+| `confidence_threshold` | float in [0, 1] | Detections below it were discarded |
+| `relation_rules_version` | string | Version of the geometric rules |
+| `duration_ms` | integer | |
+| `detection_count`, `relation_count` | integer | Must match the stored data |
+| `status` | string | `running`, `completed` or `failed` |
+| `error` | string or null | Set when `status = failed` |
 
 ### `ObjectInstance`
 
-One concrete detected object in one image. Two people in the same photo are two
-`ObjectInstance` nodes.
+One concrete detected object in one run. Two people in the same photo are two
+instances; the same person detected by two runs is also two instances.
 
-| Property | Type | Required | Notes |
-|---|---|---|---|
-| `id` | string (UUID) | yes | Unique identifier (globally unique, not per image) |
-| `x_min`, `y_min`, `x_max`, `y_max` | float | yes | Bounding box, image coordinates (origin top-left, `y` grows downward) |
-| `confidence` | float in [0, 1] | no | Absent for manually created objects |
+| Property | Type | Notes |
+|---|---|---|
+| `id` | string (UUID) | Unique |
+| `x1`, `y1`, `x2`, `y2` | float | Bounding box, image coordinates (origin top-left, `y` grows downward) |
+| `cx`, `cy`, `width`, `height` | float | Derived from the box, stored to simplify queries |
+| `confidence` | float in [0, 1] | Indexed |
 
-Derived values (`center_x`, `width`, ...) are **not** stored; they are computed from the box.
+### `ObjectClass`
 
-### `Class`
+A category such as `person` or `dog`, shared by all instances of every run.
 
-A category such as `person` or `dog`. One node per class name, shared by all instances.
+| Property | Type | Notes |
+|---|---|---|
+| `name` | string | Unique natural key; always created with `MERGE` |
+| `source` | string | Taxonomy, e.g. `coco` |
+| `external_id` | integer or null | Class id in that taxonomy |
 
-| Property | Type | Required | Notes |
-|---|---|---|---|
-| `name` | string | yes | Unique, lowercase (e.g. `person`, `traffic light`) |
+### `ModelArtifact`
+
+| Property | Type | Notes |
+|---|---|---|
+| `weights_id` | string | Unique, e.g. SHA-256 of the weights file |
+| `name`, `version`, `framework`, `license` | string | |
 
 ## Relationships
 
-| Type | Direction | Meaning |
+| Type | Direction | Properties | Meaning |
+|---|---|---|---|
+| `HAS_RUN` | `Image → InferenceRun` | | The image was analysed by the run |
+| `USED_MODEL` | `InferenceRun → ModelArtifact` | | Weights used by the run |
+| `DETECTED` | `InferenceRun → ObjectInstance` | | The run produced the instance (exactly one run per instance) |
+| `INSTANCE_OF` | `ObjectInstance → ObjectClass` | | Category (exactly one per instance) |
+| `LEFT_OF` | `A → B` | `score`, `rule_version` | A is left of B |
+| `ABOVE` | `A → B` | `score`, `rule_version` | A is above B |
+| `NEAR` | `A → B` | `distance_norm`, `rule_version` | Symmetric: stored once, from the smaller id; query without direction |
+| `OVERLAPS` | `A → B` | `iou`, `rule_version` | Symmetric: stored once, from the smaller id; query without direction |
+| `CONTAINS` | `A → B` | `ratio`, `rule_version` | A's box contains B's box (spatial containment between instances) |
+
+Rules:
+
+- Spatial relationships connect **instances of the same run**, never classes,
+  images or instances of different runs.
+- Only canonical directional types are stored. `RIGHT_OF` and `BELOW` are answered
+  by reversing the direction: `a RIGHT_OF b` is `(b)-[:LEFT_OF]->(a)`, and
+  `a BELOW b` is `(b)-[:ABOVE]->(a)`.
+- `CONTAINS` is reserved for spatial containment between instances; an image does
+  not "contain" instances in this model.
+- The relationship properties keep the measure used to decide the relationship, so
+  results can be audited and re-ranked. The rules themselves are specified in the
+  technical report ("Regras geométricas do MVP").
+
+## Schema
+
+Defined in `backend/src/visual_graph/graph/cypher/schema.cypher` and applied
+idempotently by `python -m visual_graph.graph` (and by the seed command):
+
+| Name | Kind | On |
 |---|---|---|
-| `CONTAINS` | `Image → ObjectInstance` | The object was found in the image |
-| `IS_A` | `ObjectInstance → Class` | The object's category (exactly one per instance) |
-| `LEFT_OF` | `A → B` | A is left of B |
-| `RIGHT_OF` | `A → B` | A is right of B (inverse of `LEFT_OF`; both are stored) |
-| `ABOVE` | `A → B` | A is above B |
-| `BELOW` | `A → B` | A is below B (inverse of `ABOVE`; both are stored) |
-| `NEAR` | `A → B` | Symmetric: stored once, queried without direction `(a)-[:NEAR]-(b)` |
-| `OVERLAPS` | `A → B` | Symmetric: stored once, queried without direction |
+| `image_id_unique` | uniqueness | `Image.id` |
+| `image_sha256_unique` | uniqueness | `Image.sha256` |
+| `inference_run_id_unique` | uniqueness | `InferenceRun.id` |
+| `object_instance_id_unique` | uniqueness | `ObjectInstance.id` |
+| `object_class_name_unique` | uniqueness | `ObjectClass.name` |
+| `model_artifact_weights_unique` | uniqueness | `ModelArtifact.weights_id` |
+| `object_instance_confidence` | range index | `ObjectInstance.confidence` |
 
-Spatial relationships connect **object instances**, never classes or images, and
-both ends must belong to the same image. Rules for each relationship are defined in
-[spatial-relationships.md](spatial-relationships.md); the engine's output
-(`source_id`, `type`, `target_id`) maps directly to these edges.
-Spatial relationships carry no properties: everything needed to recompute them is on the nodes.
+Property existence constraints require Enterprise Edition, so required properties
+are enforced by the domain model in the backend.
 
-### What lives where
+Databases created with the earlier model (labels `Class`, `IS_A`, and the
+`class_name_unique` / `image_uri` schema) should be reset: the old constraint and
+index are not removed automatically.
 
-- **Nodes** hold intrinsic facts (identity, geometry, confidence, file info).
-- **Relationships** hold only structure (membership, classification, spatial predicate).
-  They are derived data and can be regenerated from the node geometry.
+## Sample scene
 
-## Identifiers and uniqueness
+`backend/src/visual_graph/graph/cypher/seed_sample_scene.cypher` holds a hand-made
+street scene (person, dog, bicycle, two chairs) on a 1280×720 image, analysed by
+two runs:
 
-- `Image.id` and `ObjectInstance.id` are application-generated UUIDs (unique constraints, see issue #4).
-- `Class.name` is the natural key; `Class` nodes are created with `MERGE` so classes are not duplicated.
+- `sample-run-1` (threshold 0.40) detects all five objects: 19 relationships;
+- `sample-run-2` (threshold 0.50) misses the two chairs: 7 relationships.
 
-## Example: two people, a dog and a bicycle
+The relationships were generated from the boxes with the report's rules and
+default thresholds, so they can be checked against the spatial engine.
 
-```cypher
-CREATE (img:Image {id: "img-1", uri: "samples/street.jpg", width: 1280, height: 720})
-CREATE (p1:ObjectInstance {id: "obj-1", x_min: 100, y_min: 100, x_max: 300, y_max: 600})
-CREATE (p2:ObjectInstance {id: "obj-2", x_min: 400, y_min: 120, x_max: 580, y_max: 600})
-CREATE (d:ObjectInstance  {id: "obj-3", x_min: 320, y_min: 450, x_max: 420, y_max: 600})
-CREATE (b:ObjectInstance  {id: "obj-4", x_min: 800, y_min: 200, x_max: 1100, y_max: 650})
-MERGE (person:Class {name: "person"})
-MERGE (dog:Class {name: "dog"})
-MERGE (bike:Class {name: "bicycle"})
-CREATE (img)-[:CONTAINS]->(p1), (img)-[:CONTAINS]->(p2), (img)-[:CONTAINS]->(d), (img)-[:CONTAINS]->(b)
-CREATE (p1)-[:IS_A]->(person), (p2)-[:IS_A]->(person), (d)-[:IS_A]->(dog), (b)-[:IS_A]->(bike)
-CREATE (p1)-[:LEFT_OF]->(p2), (p2)-[:RIGHT_OF]->(p1)
-CREATE (p1)-[:LEFT_OF]->(b), (b)-[:RIGHT_OF]->(p1)
-CREATE (d)-[:NEAR]->(p1), (d)-[:NEAR]->(p2)
-CREATE (d)-[:BELOW]->(p1), (p1)-[:ABOVE]->(d)
+```bash
+cd backend
+uv run python -m visual_graph.graph.seed            # load (idempotent)
+uv run python -m visual_graph.graph.seed --remove   # delete the sample scene only
 ```
 
-## Validation against the requirements
+## Example queries
 
-- **Classes vs. instances**: `Class` and `ObjectInstance` are separate labels linked by `IS_A`.
-- **Several objects of the same class in one image**: `obj-1` and `obj-2` are both `person`
-  in `img-1`; `MATCH (:Image {id:"img-1"})-[:CONTAINS]->(o)-[:IS_A]->(:Class {name:"person"}) RETURN count(o)` returns 2.
-- **Relations connect instances**: `(obj-1)-[:LEFT_OF]->(obj-2)` distinguishes the two people,
-  which a class-level edge could not.
-- **Structural queries**: e.g. images with a person `NEAR` a dog:
+Images with a person `NEAR` a dog in the same run:
 
-  ```cypher
-  MATCH (i:Image)-[:CONTAINS]->(p)-[:IS_A]->(:Class {name:"person"}),
-        (i)-[:CONTAINS]->(d)-[:IS_A]->(:Class {name:"dog"}),
-        (p)-[:NEAR]-(d)
-  RETURN DISTINCT i
-  ```
+```cypher
+MATCH (img:Image)-[:HAS_RUN]->(run:InferenceRun)
+MATCH (run)-[:DETECTED]->(p)-[:INSTANCE_OF]->(:ObjectClass {name: 'person'})
+MATCH (run)-[:DETECTED]->(d)-[:INSTANCE_OF]->(:ObjectClass {name: 'dog'})
+MATCH (p)-[:NEAR]-(d)
+RETURN DISTINCT img.id
+```
+
+Images with a bicycle `RIGHT_OF` a person (stored as `LEFT_OF`, read in reverse):
+
+```cypher
+MATCH (img:Image)-[:HAS_RUN]->(run:InferenceRun)
+MATCH (run)-[:DETECTED]->(b)-[:INSTANCE_OF]->(:ObjectClass {name: 'bicycle'})
+MATCH (run)-[:DETECTED]->(p)-[:INSTANCE_OF]->(:ObjectClass {name: 'person'})
+MATCH (p)-[:LEFT_OF]->(b)
+RETURN DISTINCT img.id
+```
+
+The saved queries used by the backend are in `backend/src/visual_graph/graph/cypher/`.

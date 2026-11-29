@@ -1,35 +1,63 @@
 """Idempotent Neo4j schema: constraints and indexes.
 
-Every statement uses ``IF NOT EXISTS`` so ``apply_schema`` can run any number of times.
+The statements live in ``cypher/schema.cypher`` (shipped with the package). Every
+statement uses ``IF NOT EXISTS``, so ``apply_schema`` can run any number of times.
 """
+
+from __future__ import annotations
+
+import re
+from importlib import resources
 
 from neo4j import Driver
 
-SCHEMA_STATEMENTS: tuple[str, ...] = (
-    "CREATE CONSTRAINT image_id_unique IF NOT EXISTS "
-    "FOR (n:Image) REQUIRE n.id IS UNIQUE",
-    "CREATE CONSTRAINT object_instance_id_unique IF NOT EXISTS "
-    "FOR (n:ObjectInstance) REQUIRE n.id IS UNIQUE",
-    # Class uniqueness strategy: `name` is the natural key; create classes with MERGE.
-    "CREATE CONSTRAINT class_name_unique IF NOT EXISTS "
-    "FOR (n:Class) REQUIRE n.name IS UNIQUE",
-    # Required properties would need Enterprise edition, so they are enforced in code.
-    "CREATE INDEX image_uri IF NOT EXISTS FOR (n:Image) ON (n.uri)",
-    "CREATE INDEX object_instance_confidence IF NOT EXISTS "
-    "FOR (n:ObjectInstance) ON (n.confidence)",
-)
+SCHEMA_RESOURCE = "cypher/schema.cypher"
 
-EXPECTED_CONSTRAINTS = frozenset(
-    {"image_id_unique", "object_instance_id_unique", "class_name_unique"}
-)
-EXPECTED_INDEXES = frozenset({"image_uri", "object_instance_confidence"})
+_NAME_RE = re.compile(r"^CREATE (CONSTRAINT|INDEX) (\w+) ")
+
+
+def parse_statements(text: str) -> list[str]:
+    """Split a Cypher script into statements.
+
+    Lines starting with ``//`` are comments. Statements are separated by ``;`` and
+    returned on one line, without the separator; blank statements are dropped.
+    """
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("//")]
+    statements = (" ".join(chunk.split()) for chunk in "\n".join(lines).split(";"))
+    return [statement for statement in statements if statement]
+
+
+def _load_statements() -> tuple[str, ...]:
+    text = (
+        resources.files("visual_graph.graph").joinpath(SCHEMA_RESOURCE).read_text(encoding="utf-8")
+    )
+    return tuple(parse_statements(text))
+
+
+def _names(kind: str) -> frozenset[str]:
+    names = set()
+    for statement in SCHEMA_STATEMENTS:
+        match = _NAME_RE.match(statement)
+        if match is None:
+            raise ValueError(f"schema statement must be a named CREATE: {statement!r}")
+        if match.group(1) == kind:
+            names.add(match.group(2))
+    return frozenset(names)
+
+
+SCHEMA_STATEMENTS: tuple[str, ...] = _load_statements()
+EXPECTED_CONSTRAINTS: frozenset[str] = _names("CONSTRAINT")
+EXPECTED_INDEXES: frozenset[str] = _names("INDEX")
 
 
 def apply_schema(driver: Driver, database: str | None = None) -> None:
+    """Create every constraint and index, then wait until indexes are online.
+
+    Schema commands must run in auto-commit transactions, hence ``session.run``.
+    """
     with driver.session(database=database) as session:
         for statement in SCHEMA_STATEMENTS:
             session.run(statement).consume()
-        # Wait until indexes are online before returning.
         session.run("CALL db.awaitIndexes(60)").consume()
 
 

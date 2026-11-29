@@ -62,14 +62,19 @@ Requirements: Docker with Compose, and [uv](https://docs.astral.sh/uv/) for the 
 
 ```bash
 cp .env.example .env        # then set NEO4J_PASSWORD (.env is not versioned)
-docker compose up -d --wait # starts Neo4j and waits until it is healthy
+docker compose up -d --wait # starts Neo4j 2026.08.1 and waits until it is healthy
 ```
 
 * Neo4j Browser: <http://localhost:7474> (Connect URL `bolt://localhost:7687`, user/password from `.env`)
 * Data and logs are stored in `./neo4j/` (git-ignored). Stop with `docker compose down`;
   reset the database with `docker compose down` followed by deleting `./neo4j/data`.
+* The password is only applied when the database is first created. After changing
+  `NEO4J_PASSWORD`, reset the database (or change the password inside Neo4j).
+* Data created by Neo4j 5.x or with the earlier graph model (`Class`, `IS_A`) should be
+  reset before using this version.
 
-Verify the backend can connect (needs the container running):
+Verify the backend can connect (needs the container running). Integration tests only
+create and delete their own data, so they are safe to run against a development database:
 
 ```bash
 cd backend
@@ -79,6 +84,7 @@ uv run pytest -m integration
 
 ### Database schema
 
+The graph model is documented in [docs/graph-model.md](docs/graph-model.md).
 Constraints and indexes are created idempotently (safe to run repeatedly):
 
 ```bash
@@ -88,17 +94,19 @@ uv run python -m visual_graph.graph
 
 ### Sample scene graph
 
-Loads a small hand-made scene (person, dog, bicycle, two chairs) and is idempotent:
+Loads a small hand-made scene (person, dog, bicycle, two chairs) analysed by two runs,
+and is idempotent:
 
 ```bash
 cd backend
-uv run python -m visual_graph.graph.seed
+uv run python -m visual_graph.graph.seed            # load
+uv run python -m visual_graph.graph.seed --remove   # delete the sample scene only
 ```
 
 Then open <http://localhost:7474> and run:
 
 ```cypher
-MATCH p=(:Image {id: "sample-street-1"})-[*1..2]->() RETURN p
+MATCH p=(:Image {id: "sample-street-1"})-[*1..3]->() RETURN p
 ```
 
 The seed lives in `backend/src/visual_graph/graph/cypher/seed_sample_scene.cypher`.
