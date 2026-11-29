@@ -9,10 +9,10 @@ description = "Graph-based visual search and scene exploration using computer vi
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
-    "fastapi>=0.115",
+    "fastapi>=0.141",
     "uvicorn[standard]>=0.30",
     "pydantic-settings>=2.4",
-    "neo4j>=5.26",
+    "neo4j>=6.3",
 ]
 
 [project.scripts]
